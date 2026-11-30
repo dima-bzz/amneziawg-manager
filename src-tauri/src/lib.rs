@@ -959,6 +959,11 @@ fn delete_backup(profile: SshProfile, path: String) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+fn show_main_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.show().map_err(|error| error.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     start_keepalive();
@@ -972,7 +977,8 @@ pub fn run() {
             read_client_file,
             list_backups,
             read_backup,
-            delete_backup
+            delete_backup,
+            show_main_window
         ])
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {

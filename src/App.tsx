@@ -1,5 +1,5 @@
 import { type ButtonHTMLAttributes, FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -296,6 +296,12 @@ function App() {
   const [copiedFile, setCopiedFile] = useState<{ name: string } | null>(null);
   const [savedFile, setSavedFile] = useState<{ name: string; path: string } | null>(null);
   const [writingFile, setWritingFile] = useState(false);
+
+  useEffect(() => {
+    if (isTauri()) {
+      void invoke("show_main_window").catch(error => console.error("Failed to show the main window", error));
+    }
+  }, []);
 
   useEffect(() => {
     if (!copiedFile) return;
