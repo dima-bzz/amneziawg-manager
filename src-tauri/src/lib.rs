@@ -110,6 +110,7 @@ struct SshProfile {
 #[serde(rename_all = "camelCase")]
 struct ManageRequest {
     action: String,
+    json: Option<bool>,
     client_names: Option<Vec<String>>,
     client: Option<String>,
     parameter: Option<String>,
@@ -137,6 +138,25 @@ struct CommandResult {
     stdout: String,
     stderr: String,
     display_command: String,
+    report: Option<ManageReport>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ManageReport {
+    command: String,
+    ok: bool,
+    error: Option<String>,
+    #[serde(default)]
+    results: Vec<ClientOperationResult>,
+    applied: Option<bool>,
+    rolled_back: Option<bool>,
+    rollback_complete: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ClientOperationResult {
+    name: String,
+    status: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -281,6 +301,14 @@ fn validate_client(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_manage_client(name: &str) -> Result<(), String> {
+    validate_client(name)?;
+    if name.starts_with("--") || matches!(name, "-h" | "-v") {
+        return Err(format!("Имя клиента совпадает с опцией скрипта: {name}"));
+    }
+    Ok(())
+}
+
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
@@ -299,6 +327,24 @@ fn script_path(profile: &SshProfile) -> Result<&str, String> {
 
 fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
     let mut args = vec!["--no-color".to_string(), "--yes".to_string()];
+
+    if request.json == Some(true) {
+        if !matches!(
+            request.action.as_str(),
+            "add"
+                | "remove"
+                | "regen"
+                | "modify"
+                | "backup"
+                | "restore"
+                | "check"
+                | "restart"
+                | "repair-module"
+        ) {
+            return Err("Для этой команды нельзя запросить JSON-отчёт".into());
+        }
+        args.push("--json".into());
+    }
 
     if let Some(mode) = request.apply_mode.as_deref() {
         if !matches!(mode, "syncconf" | "restart") {
@@ -324,7 +370,7 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
                 .filter(|v| !v.is_empty())
                 .ok_or("Не указаны клиенты")?;
             for name in names {
-                validate_client(name)?;
+                validate_manage_client(name)?;
             }
             if request.action == "add" {
                 if let Some(expires) = request.expires.as_deref().filter(|v| !v.is_empty()) {
@@ -344,14 +390,22 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
         }
         "regen" => {
             args.push("regen".into());
-            if let Some(client) = request.client.as_deref().filter(|v| !v.is_empty()) {
-                validate_client(client)?;
+            if let Some(names) = &request.client_names {
+                if names.is_empty() {
+                    return Err("Не указаны клиенты для перевыпуска".into());
+                }
+                for name in names {
+                    validate_manage_client(name)?;
+                }
+                args.extend(names.iter().cloned());
+            } else if let Some(client) = request.client.as_deref().filter(|name| !name.is_empty()) {
+                validate_manage_client(client)?;
                 args.push(client.into());
             }
         }
         "modify" => {
             let client = request.client.as_deref().ok_or("Не указан клиент")?;
-            validate_client(client)?;
+            validate_manage_client(client)?;
             let parameter = request.parameter.as_deref().ok_or("Не указан параметр")?;
             if !matches!(
                 parameter,
@@ -448,9 +502,18 @@ fn execute_ssh(profile: &SshProfile, remote_command: &str) -> Result<Output, Str
     Ok(output)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn run_manage(profile: SshProfile, request: ManageRequest) -> Result<CommandResult, String> {
-    execute_manage(&profile, &build_manage_args(&request)?)
+    let mut result = execute_manage(&profile, &build_manage_args(&request)?)?;
+    if request.json == Some(true) {
+        result.report = parse_manage_report(&request.action, &result.stdout);
+    }
+    Ok(result)
+}
+
+fn parse_manage_report(action: &str, stdout: &str) -> Option<ManageReport> {
+    let report: ManageReport = serde_json::from_str(stdout).ok()?;
+    (report.command == action).then_some(report)
 }
 
 fn execute_manage(profile: &SshProfile, manage_args: &[String]) -> Result<CommandResult, String> {
@@ -468,10 +531,11 @@ fn execute_manage(profile: &SshProfile, manage_args: &[String]) -> Result<Comman
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         display_command: format!("manage_amneziawg.sh {}", manage_args.join(" ")),
+        report: None,
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn detect_server_version(profile: SshProfile) -> Result<Option<ServerVersions>, String> {
     let check = execute_manage(&profile, &["--json".into(), "check".into()])?;
     if let Some(versions) = ServerVersions::from_check(&check.stdout) {
@@ -495,7 +559,7 @@ fn awg_dir(profile: &SshProfile) -> Result<String, String> {
         .ok_or_else(|| "Не удалось определить директорию AmneziaWG".into())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_client_file(
     profile: SshProfile,
     client: String,
@@ -527,7 +591,7 @@ fn read_client_file(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_backups(profile: SshProfile) -> Result<Vec<BackupInfo>, String> {
     let directory = format!("{}/backups", awg_dir(&profile)?);
     let prefix = if profile.use_sudo && profile.user != "root" {
@@ -576,7 +640,7 @@ fn validate_backup_path(profile: &SshProfile, path: &str) -> Result<String, Stri
     Ok(path.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_backup(profile: SshProfile, path: String) -> Result<RemoteFile, String> {
     let path = validate_backup_path(&profile, &path)?;
     let name = Path::new(&path)
@@ -603,7 +667,7 @@ fn read_backup(profile: SshProfile, path: String) -> Result<RemoteFile, String> 
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_backup(profile: SshProfile, path: String) -> Result<(), String> {
     let path = validate_backup_path(&profile, &path)?;
     let prefix = if profile.use_sudo && profile.user != "root" {
@@ -659,6 +723,7 @@ mod tests {
     fn request(action: &str) -> ManageRequest {
         ManageRequest {
             action: action.into(),
+            json: None,
             client_names: None,
             client: None,
             parameter: None,
@@ -693,6 +758,50 @@ mod tests {
         assert!(build_manage_args(&input)
             .unwrap()
             .contains(&"--no-psk".into()));
+    }
+
+    #[test]
+    fn builds_batch_regen_and_rejects_an_empty_selection() {
+        let mut input = request("regen");
+        input.json = Some(true);
+        input.client_names = Some(vec!["phone".into(), "laptop".into()]);
+        assert_eq!(
+            build_manage_args(&input).unwrap(),
+            ["--no-color", "--yes", "--json", "regen", "phone", "laptop"]
+        );
+        input.client_names = Some(vec![]);
+        assert!(build_manage_args(&input).is_err());
+        input.client_names = Some(vec!["-v".into()]);
+        assert!(build_manage_args(&input).is_err());
+        input.client_names = None;
+        assert_eq!(
+            build_manage_args(&input).unwrap(),
+            ["--no-color", "--yes", "--json", "regen"]
+        );
+    }
+
+    #[test]
+    fn reads_partial_results_without_treating_them_as_success() {
+        let report = parse_manage_report("add", r#"{"command":"add","ok":false,"applied":true,"results":[{"name":"a","status":"created"},{"name":"b","status":"exists"}]}"#).unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.applied, Some(true));
+        assert_eq!(report.results[0].name, "a");
+        assert_eq!(report.results[1].status, "exists");
+        assert!(parse_manage_report("regen", r#"{"command":"add","ok":true}"#).is_none());
+    }
+
+    #[test]
+    fn keeps_restore_rollback_status_and_leaves_diagnose_in_text_mode() {
+        let report = parse_manage_report(
+            "restore",
+            r#"{"command":"restore","ok":false,"rolled_back":true,"rollback_complete":false}"#,
+        )
+        .unwrap();
+        assert_eq!(report.rolled_back, Some(true));
+        assert_eq!(report.rollback_complete, Some(false));
+        let mut diagnose = request("diagnose");
+        diagnose.json = Some(true);
+        assert!(build_manage_args(&diagnose).is_err());
     }
 
     #[test]

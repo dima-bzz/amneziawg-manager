@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { type ButtonHTMLAttributes, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
@@ -8,16 +8,27 @@ import "./App.css";
 type Profile = { host: string; port: number; user: string; identityFile: string; privateKey: string; useSudo: boolean; scriptPath: string };
 type ClientStatus = { status?: string; status_code?: string };
 type Client = ClientStatus & { name: string; ip?: string; client_ipv6?: string; clientIpv6?: string; expires_at?: number | null; expires_at_error?: string | null; expiry_display?: string };
-type Result = { success: boolean; exitCode: number; stdout: string; stderr: string; displayCommand: string };
+type ClientOperationResult = { name: string; status: string };
+type ManageReport = {
+  ok: boolean;
+  error: string | null;
+  results: ClientOperationResult[];
+  applied: boolean | null;
+  rolled_back: boolean | null;
+  rollback_complete: boolean | null;
+};
+type Result = { success: boolean; exitCode: number; stdout: string; stderr: string; displayCommand: string; report: ManageReport | null };
 type ServerVersions = { script_version: string; common_version: string | null };
 type Page = "overview" | "clients" | "stats" | "backups" | "check" | "diagnose" | "module" | "restart";
 type Confirmation = { action: "restart" | "repair-module" | "remove" | "restore" | "delete-backup" | "regen-all"; title: string; message: string; payload?: string };
+type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "add" | "modify" | "regen-selected" | "backup" | "client-files" | "download-backup" | "save-file";
 type StatRow = ClientStatus & { name: string; ip?: string; rx: number; tx: number; last_handshake?: number };
 type Backup = { name: string; path: string; size: number; modifiedAt: number };
 type RemoteFile = { name: string; mimeType: string; base64: string };
 type SavedProfile = Omit<Profile, "privateKey"> & { id: string; name: string };
 
 const initialProfile: Profile = { host: "", port: 22, user: "root", identityFile: "", privateKey: "", useSudo: false, scriptPath: "/root/awg/manage_amneziawg.sh" };
+const jsonResultActions = new Set(["add", "remove", "regen", "modify", "backup", "restore", "restart", "repair-module"]);
 const pageMeta: Record<Page, { eyebrow: string; title: string; description: string }> = {
   overview: { eyebrow: "СЕРВЕР AMNEZIAWG", title: "Управление VPN", description: "Состояние сервера и клиенты" },
   clients: { eyebrow: "УПРАВЛЕНИЕ ДОСТУПОМ", title: "Клиенты", description: "Устройства с доступом к VPN" },
@@ -61,9 +72,34 @@ function supportsVersion(versions: ServerVersions | null, major: number, minor: 
 }
 
 function formatOutput(result: Result): string {
-  const raw = `${result.stdout}${result.stderr ? `\n${result.stderr}` : ""}`.trim();
-  if (!raw) return result.success ? "Команда выполнена без текстового вывода." : "Команда завершилась с ошибкой.";
-  try { return JSON.stringify(JSON.parse(raw), null, 2) } catch { return raw }
+  let stdout = result.stdout.trim();
+  try { stdout = JSON.stringify(JSON.parse(stdout), null, 2) } catch { /* текстовый вывод */ }
+  return [stdout, result.stderr.trim()].filter(Boolean).join("\n\n") ||
+    (result.success ? "Команда выполнена без текстового вывода." : "Команда завершилась с ошибкой.");
+}
+
+const operationStatuses = new Map([
+  ["created", "Создан"], ["exists", "Уже существует"], ["removed", "Удалён"], ["not_found", "Не найден"],
+  ["regenerated", "Файлы перевыпущены"], ["invalid_name", "Недопустимое имя"], ["error", "Ошибка"],
+]);
+
+function describeOperation(result: Result, expectsJson: boolean): string {
+  if (result.success) return "Операция успешно выполнена";
+  const report = result.report;
+  const messages = [report?.error || (expectsJson && !report
+    ? `Нет JSON-отчёта от сервера (код ${result.exitCode})`
+    : `Ошибка выполнения, код ${result.exitCode}`)];
+  if (report?.rolled_back === true) {
+    if (report.rollback_complete === false) messages.push("Откат неполный");
+    else if (report.rollback_complete === true) messages.push("Откат выполнен полностью");
+    else messages.push("Откат выполнен, его полнота неизвестна");
+  } else if (report?.rolled_back === false) {
+    messages.push("Откат не выполнялся");
+  }
+  if (report?.applied === false && report.results.some(row => row.status === "created" || row.status === "removed")) {
+    messages.push("Изменения не применены к работающему интерфейсу");
+  }
+  return messages.join(". ");
 }
 
 function bytes(value = 0): string {
@@ -88,16 +124,24 @@ function explainConnectionError(message: string): string {
   return message;
 }
 
+function ActionButton({ pending, during, disabled, children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { pending: boolean; during: string }) {
+  return <button {...props} disabled={disabled || pending} aria-busy={pending || undefined}>
+    {pending ? <><i className="button-spinner" aria-hidden="true" />{during}</> : children}
+  </button>;
+}
+
 function App() {
   const [profile, setProfile] = useState(initialProfile);
   const [clients, setClients] = useState<Client[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [page, setPage] = useState<Page>("overview");
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<{ action: PendingAction; item?: string } | null>(null);
+  const operationRunning = useRef(false);
   const [server, setServer] = useState<{ profile: Profile; versions: ServerVersions | null } | null>(null);
   const [output, setOutput] = useState("Выберите операцию в меню слева.");
   const [lastCommand, setLastCommand] = useState("");
-  const [notice, setNotice] = useState<{ kind: "success" | "error" | "busy"; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const [operationResults, setOperationResults] = useState<ClientOperationResult[]>([]);
   const [showSettings, setShowSettings] = useState(true);
   const [connectionError, setConnectionError] = useState("");
   const [showAdd, setShowAdd] = useState(false);
@@ -113,8 +157,6 @@ function App() {
   const [savedProfiles, setSavedProfiles] = useState<SavedProfile[]>([]);
   const [profileName, setProfileName] = useState("Мой сервер");
   const [clientFiles, setClientFiles] = useState<{ client: string; conf?: RemoteFile; qr?: RemoteFile; vpnuri?: RemoteFile } | null>(null);
-  const [filesBusy, setFilesBusy] = useState(false);
-  const [backupBusy, setBackupBusy] = useState<string | null>(null);
   const [savedPath, setSavedPath] = useState<string | null>(null);
 
   useEffect(() => {
@@ -133,25 +175,51 @@ function App() {
   const serverVersions = connected ? server.versions : null;
   const hasDefaultPresharedKey = supportsVersion(serverVersions, 6, 3);
   const usePresharedKey = psk ?? hasDefaultPresharedKey;
+  const busy = pending !== null;
+  const filesBusy = pending?.action === "client-files";
 
-  async function run(request: Record<string, unknown>, destination?: Page): Promise<Result> {
-    if (destination) setPage(destination);
-    setBusy(true); setNotice({ kind: "busy", text: "Команда отправлена на сервер…" });
+  function isPending(action: PendingAction, item?: string): boolean {
+    return pending?.action === action && (item === undefined || pending.item === item);
+  }
+
+  async function perform(action: PendingAction, task: () => Promise<void>, item?: string) {
+    if (operationRunning.current) return;
+    operationRunning.current = true;
+    setPending({ action, item });
+    setNotice(null);
     try {
-      const result = await invoke<Result>("run_manage", { profile, request });
+      await task();
+    } catch (error) {
+      setOutput(String(error));
+      setNotice({ kind: "error", text: `Не удалось выполнить операцию: ${String(error)}` });
+    } finally {
+      operationRunning.current = false;
+      setPending(null);
+    }
+  }
+
+  async function run(request: { action: string } & Record<string, unknown>, destination?: Page): Promise<Result> {
+    if (destination) setPage(destination);
+    const json = supportsVersion(serverVersions, 5, 21) && jsonResultActions.has(request.action);
+    setOperationResults([]);
+    try {
+      const received = await invoke<Result>("run_manage", { profile, request: { ...request, json } });
+      const result = { ...received, success: received.success && (!json || received.report?.ok === true) };
       setLastCommand(result.displayCommand); setOutput(formatOutput(result));
-      setNotice({ kind: result.success ? "success" : "error", text: result.success ? "Операция успешно выполнена" : `Ошибка выполнения, код ${result.exitCode}` });
+      setNotice({ kind: result.success ? "success" : "error", text: describeOperation(result, json) });
+      setOperationResults(result.report?.results ?? []);
       return result;
     } catch (error) {
       setOutput(String(error)); setNotice({ kind: "error", text: "Не удалось выполнить операцию" });
       throw error;
-    } finally { setBusy(false) }
+    }
   }
 
-  async function refresh(destination: Page = "clients") {
+  async function refresh(destination: Page = "clients", quiet = false) {
     try {
-      setConnectionError("");
-      const result = await run({ action: "list", verbose: false }, destination);
+      if (!quiet) setConnectionError("");
+      const request = { action: "list", verbose: false };
+      const result = quiet ? await invoke<Result>("run_manage", { profile, request }) : await run(request, destination);
       if (!result.success) throw new Error(result.stderr || "Команда завершилась с ошибкой");
       const parsed = JSON.parse(result.stdout);
       const jsonClients: Client[] = Array.isArray(parsed) ? parsed : parsed.clients ?? [];
@@ -166,36 +234,44 @@ function App() {
         }
       }
       let versions = serverVersions;
-      if (!connected || destination === "overview") {
-        setBusy(true);
+      if (!quiet && (!connected || destination === "overview")) {
         try {
           versions = await invoke<ServerVersions | null>("detect_server_version", { profile });
         } catch {
           versions = null;
-        } finally {
-          setBusy(false);
         }
       }
       setClients(jsonClients.map(client => ({ ...client, status: clientStatus(client), expiry_display: expiryByName.get(client.name) })));
-      setServer({ profile, versions }); setShowSettings(false); setSelected(new Set());
-      if (profile.identityFile) saveProfile();
+      setSelected(new Set());
+      if (!quiet) {
+        setServer({ profile, versions }); setShowSettings(false);
+        if (profile.identityFile) saveProfile();
+      }
     } catch (error) {
       const message = explainConnectionError(String(error).replace(/^Error:\s*/, ""));
-      setServer(null); setConnectionError(message); setOutput(`Ошибка подключения или чтения списка:\n${message}`);
+      if (quiet) {
+        setNotice(previous => ({ kind: "error", text: `${previous?.text ?? ""}\nНе удалось обновить список клиентов: ${message}`.trim() }));
+        setSelected(new Set());
+      } else {
+        setServer(null); setConnectionError(message); setOutput(`Ошибка подключения или чтения списка:\n${message}`);
+        setNotice({ kind: "error", text: `Не удалось загрузить список клиентов: ${message}` });
+      }
     }
   }
 
-  async function navigate(target: Page) {
+  function navigate(target: Page) {
     if (target === "overview") { setPage(target); return }
-    if (target === "clients") { await refresh("clients"); return }
-    if (target === "backups") { setPage("backups"); await loadBackups(); return }
-    const result = await run({ action: target }, target);
-    if (target === "stats" && result.success) {
-      try {
-        const rows: StatRow[] = JSON.parse(result.stdout);
-        setStats(rows.map(row => ({ ...row, status: clientStatus(row) })));
-      } catch { setStats([]) }
-    }
+    return perform(target, async () => {
+      if (target === "clients") { await refresh("clients"); return }
+      if (target === "backups") { setPage("backups"); await loadBackups(); return }
+      const result = await run({ action: target }, target);
+      if (target === "stats" && result.success) {
+        try {
+          const rows: StatRow[] = JSON.parse(result.stdout);
+          setStats(rows.map(row => ({ ...row, status: clientStatus(row) })));
+        } catch { setStats([]) }
+      }
+    });
   }
 
   function saveProfile() {
@@ -216,27 +292,29 @@ function App() {
   }
 
   async function loadBackups() {
-    setBusy(true); setNotice({ kind: "busy", text: "Получаем список резервных копий…" });
     try {
       const items = await invoke<Backup[]>("list_backups", { profile }); setBackups(items);
       setNotice({ kind: "success", text: `Найдено резервных копий: ${items.length}` });
     } catch (error) { setOutput(String(error)); setNotice({ kind: "error", text: "Не удалось получить резервные копии" }) }
-    finally { setBusy(false) }
   }
 
-  async function createBackup() {
-    const result = await run({ action: "backup" }, "backups"); if (result.success) await loadBackups();
+  function createBackup() {
+    return perform("backup", async () => {
+      const result = await run({ action: "backup" }, "backups");
+      if (result.success) await loadBackups();
+    });
   }
 
-  async function openClientFiles(client: string) {
-    setFilesBusy(true); setSavedPath(null); setClientFiles({ client });
-    try {
-      const conf = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: "conf" });
-      const qr = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: "qr" });
-      const vpnuri = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: "vpnuri" });
-      setClientFiles({ client, conf, qr, vpnuri });
-    } catch (error) { setNotice({ kind: "error", text: `Не удалось получить файлы ${client}: ${String(error)}` }) }
-    finally { setFilesBusy(false) }
+  function openClientFiles(client: string) {
+    return perform("client-files", async () => {
+      setSavedPath(null); setClientFiles({ client });
+      try {
+        const conf = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: "conf" });
+        const qr = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: "qr" });
+        const vpnuri = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: "vpnuri" });
+        setClientFiles({ client, conf, qr, vpnuri });
+      } catch (error) { setNotice({ kind: "error", text: `Не удалось получить файлы ${client}: ${String(error)}` }) }
+    });
   }
 
   async function saveRemoteFile(file: RemoteFile) {
@@ -250,110 +328,206 @@ function App() {
     } catch (error) { setNotice({ kind: "error", text: `Не удалось сохранить файл: ${String(error)}` }) }
   }
 
-  async function downloadBackup(item: Backup) {
-    setBackupBusy(item.path); setSavedPath(null); setNotice({ kind: "busy", text: `Загружаем ${item.name}…` });
-    try {
-      const file = await invoke<RemoteFile>("read_backup", { profile, path: item.path });
-      await saveRemoteFile(file);
-    } catch (error) { setNotice({ kind: "error", text: `Не удалось скачать бэкап: ${String(error)}` }) }
-    finally { setBackupBusy(null) }
+  function saveClientFile(file: RemoteFile) {
+    return perform("save-file", () => saveRemoteFile(file), file.name);
   }
 
-  async function addClients(event: FormEvent) {
+  function downloadBackup(item: Backup) {
+    return perform("download-backup", async () => {
+      setSavedPath(null);
+      try {
+        const file = await invoke<RemoteFile>("read_backup", { profile, path: item.path });
+        await saveRemoteFile(file);
+      } catch (error) { setNotice({ kind: "error", text: `Не удалось скачать бэкап: ${String(error)}` }) }
+    }, item.path);
+  }
+
+  function addClients(event: FormEvent) {
     event.preventDefault();
     const names = newNames.split(/[\s,]+/).filter(Boolean);
     if (!names.length) return;
     const pskOverride = serverVersions && usePresharedKey !== hasDefaultPresharedKey
       ? (usePresharedKey ? "enabled" : "disabled")
       : null;
-    const result = await run({ action: "add", clientNames: names, expires: expires || null, psk: pskOverride }, "clients");
-    if (result.success) { setShowAdd(false); setNewNames(""); await refresh("clients") }
-  }
-
-  async function executeConfirmation() {
-    if (!confirmation) return;
-    const action = confirmation.action; setConfirmation(null);
-    if (action === "remove") {
-      const result = await run({ action: "remove", clientNames: [...selected] }, "clients");
-      if (result.success) await refresh("clients");
-    } else if (action === "restore") {
-      const result = await run({ action: "restore", backupPath: confirmation.payload }, "backups"); if (result.success) await loadBackups();
-    } else if (action === "delete-backup") {
-      try {
-        await invoke("delete_backup", { profile, path: confirmation.payload });
-        await loadBackups(); setNotice({ kind: "success", text: `Резервная копия удалена: ${confirmation.message}` });
-      } catch (error) { setNotice({ kind: "error", text: `Не удалось удалить бэкап: ${String(error)}` }) }
-    } else if (action === "regen-all") {
-      const result = await run({ action: "regen" }, "clients");
-      if (result.success) {
-        await refresh("clients");
-        setNotice({ kind: "success", text: "Конфиги, QR-коды и vpn:// URI всех клиентов перегенерированы" });
+    return perform("add", async () => {
+      const result = await runClientOperation({ action: "add", clientNames: names, expires: expires || null, psk: pskOverride });
+      if (result?.success || result?.report?.results.length) {
+        const created = new Set(result.report?.results.filter(row => row.status === "created").map(row => row.name));
+        setShowAdd(false);
+        setNewNames(result.success ? "" : names.filter(name => !created.has(name)).join(" "));
       }
-    } else await run({ action }, action === "restart" ? "restart" : "module");
+    });
   }
 
-  async function regenerateSelected() {
-    for (const client of selected) { const result = await run({ action: "regen", client }, "clients"); if (!result.success) return }
-    await refresh("clients");
+  async function runClientOperation(request: { action: string } & Record<string, unknown>): Promise<Result | null> {
+    try {
+      return await run(request, "clients");
+    } catch {
+      return null;
+    } finally {
+      await refresh("clients", true);
+    }
   }
 
-  async function modifyClient(event: FormEvent) {
+  function executeConfirmation() {
+    if (!confirmation) return;
+    const { action, message, payload } = confirmation;
+    return perform(action, async () => {
+      try {
+        if (action === "remove") {
+          if (selected.size > 0) await runClientOperation({ action: "remove", clientNames: [...selected] });
+        } else if (action === "restore") {
+          const result = await run({ action: "restore", backupPath: payload }, "backups"); if (result.success) await loadBackups();
+        } else if (action === "delete-backup") {
+          await invoke("delete_backup", { profile, path: payload });
+          await loadBackups(); setNotice({ kind: "success", text: `Резервная копия удалена: ${message}` });
+        } else if (action === "regen-all") {
+          await runClientOperation({ action: "regen" });
+        } else await run({ action }, action === "restart" ? "restart" : "module");
+      } finally { setConfirmation(null) }
+    });
+  }
+
+  function regenerateSelected() {
+    if (selected.size === 0) return;
+    return perform("regen-selected", async () => {
+      await runClientOperation({ action: "regen", clientNames: [...selected] });
+    });
+  }
+
+  function modifyClient(event: FormEvent) {
     event.preventDefault(); if (!editClient) return;
-    const result = await run({ action: "modify", client: editClient, parameter: editParameter, value: editValue }, "clients");
-    if (result.success) { setEditClient(null); setEditValue(""); await refresh("clients") }
+    return perform("modify", async () => {
+      const result = await runClientOperation({ action: "modify", client: editClient, parameter: editParameter, value: editValue });
+      if (result?.success) { setEditClient(null); setEditValue("") }
+    });
   }
 
   function toggle(name: string) { setSelected(current => { const next = new Set(current); next.has(name) ? next.delete(name) : next.add(name); return next }) }
   const meta = pageMeta[page];
+  const displayedNotice = pending ? { kind: "busy", text: "Операция выполняется…" } : notice;
 
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><span className="brand-mark">A</span><div><strong>AmneziaWG</strong><small>Manager</small></div></div>
       <nav>
-        {(["overview", "clients", "stats", "backups", "check", "diagnose"] as Page[]).map((item, index) => <button key={item} className={`nav-item ${page === item ? "active" : ""}`} onClick={() => navigate(item)} disabled={busy}><span>{["◫", "♙", "⌁", "↻", "✓", "◇"][index]}</span>{pageMeta[item].title}</button>)}
+        {(["overview", "clients", "stats", "backups", "check", "diagnose"] as Page[]).map((item, index) => <button key={item} className={`nav-item ${page === item ? "active" : ""}`} onClick={() => navigate(item)} disabled={busy} aria-busy={isPending(item) || undefined}><span>{isPending(item) ? <i className="button-spinner" aria-hidden="true" /> : ["◫", "♙", "⌁", "↻", "✓", "◇"][index]}</span>{pageMeta[item].title}</button>)}
         <div className="nav-separator" />
         <button className={`nav-item ${page === "module" ? "active" : ""}`} onClick={() => setConfirmation({ action: "repair-module", title: "Восстановить модуль?", message: "Будут проверены заголовки ядра, DKMS и сервис AmneziaWG." })} disabled={busy}><span>⚒</span>Восстановить модуль</button>
         <button className={`nav-item ${page === "restart" ? "active" : ""}`} onClick={() => setConfirmation({ action: "restart", title: "Перезапустить сервис?", message: "Текущие VPN-соединения кратковременно прервутся." })} disabled={busy}><span>↯</span>Перезапустить сервис</button>
       </nav>
-      <div className="sidebar-bottom"><button className="nav-item" onClick={() => setShowSettings(true)}><span>⚙</span> Подключение</button><div className={`connection ${connected ? "online" : ""}`}><i />{connected ? profile.host : "Не подключено"}</div></div>
+      <div className="sidebar-bottom"><button className="nav-item" disabled={busy} onClick={() => setShowSettings(true)}><span>⚙</span> Подключение</button><div className={`connection ${connected ? "online" : ""}`}><i />{connected ? profile.host : "Не подключено"}</div></div>
     </aside>
 
     <main className="content">
       <header><div><p className="eyebrow">{meta.eyebrow}</p><h1>{meta.title}</h1><p className="page-description">{meta.description}</p></div>
-        <div className="header-actions"><button className="secondary" onClick={() => refresh(page === "overview" ? "overview" : "clients")} disabled={busy}>↻ Обновить</button>{page === "clients" && <button className="primary" onClick={() => { setPsk(null); setShowAdd(true) }} disabled={busy}>＋ Добавить клиента</button>}</div>
+        <div className="header-actions">
+          {(page === "overview" || page === "clients") && <ActionButton className="secondary" onClick={() => perform("refresh", () => refresh(page))} disabled={busy} pending={isPending("refresh")} during="Обновляем…">↻ Обновить</ActionButton>}
+          {(page === "check" || page === "diagnose") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy} pending={isPending(page)} during="Проверяем…">↻ Обновить</ActionButton>}
+          {page === "clients" && <button className="primary" onClick={() => { setPsk(null); setNotice(null); setShowAdd(true) }} disabled={busy}>＋ Добавить клиента</button>}
+        </div>
       </header>
 
-      {notice && <div className={`notice ${notice.kind}`}><span>{notice.kind === "busy" ? <i className="spinner" /> : notice.kind === "success" ? "✓" : "!"}</span><strong>{notice.text}</strong>{lastCommand && <small>{lastCommand}</small>}</div>}
+      {displayedNotice && <div className={`notice ${displayedNotice.kind}`} role="status"><span>{busy ? <i className="spinner" aria-hidden="true" /> : displayedNotice.kind === "success" ? "✓" : "!"}</span><strong>{displayedNotice.text}</strong>{!busy && lastCommand && <small>{lastCommand}</small>}</div>}
+
+      {page === "clients" && !busy && operationResults.length > 0 && <section className="panel">
+        <div className="panel-title"><h2>Результат операции</h2></div>
+        <div className="table-wrap"><table>
+          <thead><tr><th>Клиент</th><th>Результат</th></tr></thead>
+          <tbody>{operationResults.map((row, index) => <tr key={index}>
+            <td>{row.name}</td><td>{operationStatuses.get(row.status) ?? `Неизвестный результат: ${row.status}`}</td>
+          </tr>)}</tbody>
+        </table></div>
+      </section>}
 
       {page === "overview" ? <>
         <section className="metrics"><article><span className="metric-icon green">✓</span><div><small>Состояние</small><strong>{connected ? "Подключён" : "Нет связи"}</strong></div></article><article><span className="metric-icon blue">♙</span><div><small>Всего клиентов</small><strong>{clients.length}</strong></div></article><article><span className="metric-icon violet">⌁</span><div><small>Активны сейчас</small><strong>{activeCount}</strong></div></article></section>
-        <section className="overview-grid"><button onClick={() => navigate("check")}><span>✓</span><div><strong>Проверить сервер</strong><small>Сервис, порт, firewall и forwarding</small></div></button><button onClick={() => navigate("stats")}><span>⌁</span><div><strong>Посмотреть статистику</strong><small>Трафик и последние подключения</small></div></button><button onClick={() => navigate("backups")}><span>↻</span><div><strong>Создать резервную копию</strong><small>Конфиги, ключи и сроки клиентов</small></div></button></section>
+        <section className="overview-grid"><button disabled={busy} onClick={() => navigate("check")}><span>✓</span><div><strong>Проверить сервер</strong><small>Сервис, порт, firewall и forwarding</small></div></button><button disabled={busy} onClick={() => navigate("stats")}><span>⌁</span><div><strong>Посмотреть статистику</strong><small>Трафик и последние подключения</small></div></button><button disabled={busy} onClick={() => navigate("backups")}><span>↻</span><div><strong>Создать резервную копию</strong><small>Конфиги, ключи и сроки клиентов</small></div></button></section>
         <section className="panel server-card"><div className="panel-title"><div><h2>Текущее подключение</h2><p>Параметры активного SSH-сеанса</p></div></div><dl><div><dt>Сервер</dt><dd>{connected ? profile.host : "Не подключено"}</dd></div><div><dt>Пользователь</dt><dd>{profile.user}</dd></div><div><dt>Скрипт</dt><dd className="mono">{profile.scriptPath}</dd></div><div><dt>Версия скрипта</dt><dd>{serverVersions?.script_version ?? (connected ? "Не определена" : "—")}</dd></div>{serverVersions?.common_version && <div><dt>Версия библиотеки</dt><dd>{serverVersions.common_version}</dd></div>}</dl></section>
       </> : page === "clients" ? <>
-        <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions"><button className="secondary" onClick={() => setConfirmation({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", message: "Будут обновлены .conf, QR-коды и vpn:// URI всех существующих клиентов. После изменения серверных настроек новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>{selected.size > 0 && <><button className="secondary" onClick={regenerateSelected}>Только выбранные</button><button className="danger" onClick={() => setConfirmation({ action: "remove", title: "Удалить клиентов?", message: [...selected].join(", ") })}>Удалить ({selected.size})</button></>}</div></div>
-          <div className="table-wrap"><table><thead><tr><th></th><th>Имя</th><th>IPv4</th><th>IPv6</th><th>Статус</th><th>Срок действия</th><th></th></tr></thead><tbody>{clients.length ? clients.map(client => <tr key={client.name}><td><input type="checkbox" checked={selected.has(client.name)} onChange={() => toggle(client.name)} /></td><td><strong>{client.name}</strong></td><td className="mono">{String(client.ip ?? "—")}</td><td className="mono">{String(client.client_ipv6 ?? client.clientIpv6 ?? "—")}</td><td><span className="status">{String(client.status ?? "Нет данных")}</span></td><td>{expiryText(client)}</td><td><div className="row-actions"><button className="row-action" onClick={() => openClientFiles(client.name)}>Файлы</button><button className="row-action" onClick={() => setEditClient(client.name)}>Изменить</button></div></td></tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody></table></div>
+        <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions">
+          <button className="secondary" disabled={busy} onClick={() => setConfirmation({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", message: "Будут обновлены .conf, QR-коды и vpn:// URI всех существующих клиентов. После изменения серверных настроек новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>
+          {selected.size > 0 && <>
+            <ActionButton className="secondary" disabled={busy} pending={isPending("regen-selected")} during="Перевыпускаем…" onClick={regenerateSelected}>Только выбранные</ActionButton>
+            <button className="danger" disabled={busy} onClick={() => setConfirmation({ action: "remove", title: "Удалить клиентов?", message: [...selected].join(", ") })}>Удалить ({selected.size})</button>
+          </>}
+        </div></div>
+          <div className="table-wrap"><table><thead><tr><th></th><th>Имя</th><th>IPv4</th><th>IPv6</th><th>Статус</th><th>Срок действия</th><th></th></tr></thead><tbody>{clients.length ? clients.map(client => <tr key={client.name}><td><input type="checkbox" disabled={busy} checked={selected.has(client.name)} onChange={() => toggle(client.name)} /></td><td><strong>{client.name}</strong></td><td className="mono">{String(client.ip ?? "—")}</td><td className="mono">{String(client.client_ipv6 ?? client.clientIpv6 ?? "—")}</td><td><span className="status">{String(client.status ?? "Нет данных")}</span></td><td>{expiryText(client)}</td><td><div className="row-actions"><button className="row-action" disabled={busy} onClick={() => openClientFiles(client.name)}>Файлы</button><button className="row-action" disabled={busy} onClick={() => { setNotice(null); setEditClient(client.name) }}>Изменить</button></div></td></tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody></table></div>
         </section>
-      </> : page === "stats" ? <section className="panel stats-panel"><div className="panel-title"><div><h2>Трафик клиентов</h2><p>Данные команды stats --json</p></div><button className="secondary" onClick={() => navigate("stats")}>Обновить</button></div><div className="table-wrap"><table><thead><tr><th>Клиент</th><th>IP</th><th>Получено</th><th>Отправлено</th><th>Последний handshake</th><th>Статус</th></tr></thead><tbody>{stats.length ? stats.map(row => <tr key={row.name}><td><strong>{row.name}</strong></td><td className="mono">{row.ip ?? "—"}</td><td>{bytes(row.rx)}</td><td>{bytes(row.tx)}</td><td>{row.last_handshake ? new Date(row.last_handshake * 1000).toLocaleString("ru-RU") : "Никогда"}</td><td><span className="status">{row.status ?? "Нет данных"}</span></td></tr>) : <tr><td className="empty" colSpan={6}>Статистика отсутствует</td></tr>}</tbody></table></div></section>
-      : page === "backups" ? <section className="panel backups-panel"><div className="panel-title"><div><h2>Резервные копии</h2><p>Архивы из каталога сервера</p></div><div className="selection-actions"><button className="secondary" onClick={loadBackups}>Обновить список</button><button className="primary" onClick={createBackup}>Создать копию</button></div></div><div className="backup-list">{backups.length ? backups.map(item => <article key={item.path} className={backupBusy === item.path ? "downloading" : ""}><span className="backup-icon">↻</span><div><strong>{item.name}</strong><small>{bytes(item.size)} · {new Date(item.modifiedAt * 1000).toLocaleString("ru-RU")}</small>{backupBusy === item.path && <span className="download-progress"><i /></span>}</div><div className="backup-actions"><button className="secondary" disabled={!!backupBusy} onClick={() => downloadBackup(item)}>Скачать</button><button className="secondary" disabled={!!backupBusy} onClick={() => setConfirmation({ action: "restore", title: "Восстановить эту копию?", message: item.name, payload: item.path })}>Восстановить</button><button className="danger" disabled={!!backupBusy} onClick={() => setConfirmation({ action: "delete-backup", title: "Удалить резервную копию?", message: item.name, payload: item.path })}>Удалить</button></div></article>) : <div className="empty">Резервные копии не найдены</div>}</div></section>
+      </> : page === "stats" ? <section className="panel stats-panel"><div className="panel-title"><div><h2>Трафик клиентов</h2><p>Данные команды stats --json</p></div><ActionButton className="secondary" disabled={busy} pending={isPending("stats")} during="Обновляем…" onClick={() => navigate("stats")}>Обновить</ActionButton></div><div className="table-wrap"><table><thead><tr><th>Клиент</th><th>IP</th><th>Получено</th><th>Отправлено</th><th>Последний handshake</th><th>Статус</th></tr></thead><tbody>{stats.length ? stats.map(row => <tr key={row.name}><td><strong>{row.name}</strong></td><td className="mono">{row.ip ?? "—"}</td><td>{bytes(row.rx)}</td><td>{bytes(row.tx)}</td><td>{row.last_handshake ? new Date(row.last_handshake * 1000).toLocaleString("ru-RU") : "Никогда"}</td><td><span className="status">{row.status ?? "Нет данных"}</span></td></tr>) : <tr><td className="empty" colSpan={6}>{isPending("stats") ? "Загружаем статистику…" : "Статистика отсутствует"}</td></tr>}</tbody></table></div></section>
+      : page === "backups" ? <section className="panel backups-panel">
+        <div className="panel-title"><div><h2>Резервные копии</h2><p>Архивы из каталога сервера</p></div><div className="selection-actions">
+          <ActionButton className="secondary" disabled={busy} pending={isPending("backups")} during="Обновляем…" onClick={() => perform("backups", loadBackups)}>Обновить список</ActionButton>
+          <ActionButton className="primary" disabled={busy} pending={isPending("backup")} during="Создаём копию…" onClick={createBackup}>Создать копию</ActionButton>
+        </div></div>
+        <div className="backup-list">{backups.length ? backups.map(item => {
+          const downloading = isPending("download-backup", item.path);
+          return <article key={item.path} className={downloading ? "downloading" : ""}>
+            <span className="backup-icon">↻</span><div><strong>{item.name}</strong><small>{bytes(item.size)} · {new Date(item.modifiedAt * 1000).toLocaleString("ru-RU")}</small>{downloading && <span className="download-progress"><i /></span>}</div>
+            <div className="backup-actions">
+              <ActionButton className="secondary" disabled={busy} pending={downloading} during="Скачиваем…" onClick={() => downloadBackup(item)}>Скачать</ActionButton>
+              <button className="secondary" disabled={busy} onClick={() => setConfirmation({ action: "restore", title: "Восстановить эту копию?", message: item.name, payload: item.path })}>Восстановить</button>
+              <button className="danger" disabled={busy} onClick={() => setConfirmation({ action: "delete-backup", title: "Удалить резервную копию?", message: item.name, payload: item.path })}>Удалить</button>
+            </div>
+          </article>;
+        }) : <div className="empty">{isPending("backups") ? "Загружаем резервные копии…" : "Резервные копии не найдены"}</div>}</div>
+      </section>
       : <section className="panel result-panel"><div className="panel-title"><div><h2>Ответ сервера</h2><p>{lastCommand || "Команда ещё не запускалась"}</p></div>{busy && <i className="spinner dark" />}</div><pre>{busy ? "Ожидаем ответ сервера…" : output}</pre></section>}
     </main>
 
-    {showSettings && <div className="modal-backdrop connection-backdrop"><form className="modal connection-modal" onSubmit={e => { e.preventDefault(); refresh("overview") }}><div className="modal-head"><div><p className="eyebrow">SSH</p><h2>Подключение к серверу</h2></div>{connected && <button type="button" className="icon-button" onClick={() => setShowSettings(false)}>×</button>}</div>{savedProfiles.length > 0 && <label>Сохранённый профиль<select value={`${profile.user}@${profile.host}:${profile.port}`} onChange={e => loadProfile(e.target.value)}><option value="">Выберите сервер</option>{savedProfiles.map(item => <option key={item.id} value={item.id}>{item.name} — {item.host}</option>)}</select></label>}{connectionError && <div className="inline-error"><strong>Не удалось подключиться</strong><pre>{connectionError}</pre></div>}<label>Название профиля<input value={profileName} onChange={e => setProfileName(e.target.value)} /></label><label>Адрес сервера<input required placeholder="vpn.example.com или 203.0.113.10" value={profile.host} onChange={e => setProfile({ ...profile, host: e.target.value })} /></label><div className="form-row"><label>Пользователь<input required value={profile.user} onChange={e => setProfile({ ...profile, user: e.target.value, useSudo: e.target.value !== "root" })} /></label><label>Порт<input type="number" min="1" max="65535" value={profile.port} onChange={e => setProfile({ ...profile, port: Number(e.target.value) })} /></label></div><div className="key-choice"><label>Путь к приватному ключу<input placeholder="/Users/name/.ssh/id_ed25519" value={profile.identityFile} onChange={e => setProfile({ ...profile, identityFile: e.target.value, privateKey: e.target.value ? "" : profile.privateKey })} /></label><span>или</span><label>Вставить приватный ключ<textarea rows={5} placeholder={'-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----'} value={profile.privateKey} onChange={e => setProfile({ ...profile, privateKey: e.target.value, identityFile: e.target.value ? "" : profile.identityFile })} /></label></div><label>Путь к скрипту<input value={profile.scriptPath} onChange={e => setProfile({ ...profile, scriptPath: e.target.value })} /></label><label className="check"><input type="checkbox" checked={profile.useSudo} onChange={e => setProfile({ ...profile, useSudo: e.target.checked })} /> Выполнять через sudo без запроса пароля</label><div className="form-actions"><button type="button" className="secondary" onClick={saveProfile}>Сохранить профиль</button><button className="primary" disabled={busy}>{busy ? "Подключение…" : "Подключиться"}</button></div></form></div>}
+    {showSettings && <div className="modal-backdrop connection-backdrop"><form className="modal connection-modal" onSubmit={e => { e.preventDefault(); perform("connect", () => refresh("overview")) }}>
+      <div className="modal-head"><div><p className="eyebrow">SSH</p><h2>Подключение к серверу</h2></div>{connected && <button type="button" className="icon-button" disabled={busy} onClick={() => setShowSettings(false)}>×</button>}</div>
+      {savedProfiles.length > 0 && <label>Сохранённый профиль<select disabled={busy} value={`${profile.user}@${profile.host}:${profile.port}`} onChange={e => loadProfile(e.target.value)}><option value="">Выберите сервер</option>{savedProfiles.map(item => <option key={item.id} value={item.id}>{item.name} — {item.host}</option>)}</select></label>}
+      {connectionError && <div className="inline-error"><strong>Не удалось подключиться</strong><pre>{connectionError}</pre></div>}
+      <label>Название профиля<input disabled={busy} value={profileName} onChange={e => setProfileName(e.target.value)} /></label>
+      <label>Адрес сервера<input disabled={busy} required placeholder="vpn.example.com или 203.0.113.10" value={profile.host} onChange={e => setProfile({ ...profile, host: e.target.value })} /></label>
+      <div className="form-row"><label>Пользователь<input disabled={busy} required value={profile.user} onChange={e => setProfile({ ...profile, user: e.target.value, useSudo: e.target.value !== "root" })} /></label><label>Порт<input disabled={busy} type="number" min="1" max="65535" value={profile.port} onChange={e => setProfile({ ...profile, port: Number(e.target.value) })} /></label></div>
+      <div className="key-choice"><label>Путь к приватному ключу<input disabled={busy} placeholder="/Users/name/.ssh/id_ed25519" value={profile.identityFile} onChange={e => setProfile({ ...profile, identityFile: e.target.value, privateKey: e.target.value ? "" : profile.privateKey })} /></label><span>или</span><label>Вставить приватный ключ<textarea disabled={busy} rows={5} placeholder={'-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----'} value={profile.privateKey} onChange={e => setProfile({ ...profile, privateKey: e.target.value, identityFile: e.target.value ? "" : profile.identityFile })} /></label></div>
+      <label>Путь к скрипту<input disabled={busy} value={profile.scriptPath} onChange={e => setProfile({ ...profile, scriptPath: e.target.value })} /></label>
+      <label className="check"><input type="checkbox" disabled={busy} checked={profile.useSudo} onChange={e => setProfile({ ...profile, useSudo: e.target.checked })} /> Выполнять через sudo без запроса пароля</label>
+      <div className="form-actions"><button type="button" className="secondary" disabled={busy} onClick={saveProfile}>Сохранить профиль</button><ActionButton className="primary" disabled={busy} pending={isPending("connect")} during="Подключаемся…">Подключиться</ActionButton></div>
+    </form></div>}
 
-    {showAdd && <div className="modal-backdrop"><form className="modal small" onSubmit={addClients}><div className="modal-head"><h2>Добавить клиентов</h2><button type="button" className="icon-button" onClick={() => setShowAdd(false)}>×</button></div><label>Имена<input autoFocus required placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">Разделяйте пробелом или запятой</span></label><label>Срок действия<select value={expires} onChange={e => setExpires(e.target.value)}><option value="">Без срока</option><option value="1h">1 час</option><option value="12h">12 часов</option><option value="1d">1 день</option><option value="7d">7 дней</option><option value="30d">30 дней</option><option value="4w">4 недели</option></select></label>
+    {showAdd && <div className="modal-backdrop"><form className="modal small" onSubmit={addClients}>
+      <div className="modal-head"><h2>Добавить клиентов</h2><button type="button" className="icon-button" disabled={busy} onClick={() => setShowAdd(false)}>×</button></div>
+      <label>Имена<input autoFocus required disabled={busy} placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">Разделяйте пробелом или запятой</span></label>
+      <label>Срок действия<select disabled={busy} value={expires} onChange={e => setExpires(e.target.value)}><option value="">Без срока</option><option value="1h">1 час</option><option value="12h">12 часов</option><option value="1d">1 день</option><option value="7d">7 дней</option><option value="30d">30 дней</option><option value="4w">4 недели</option></select></label>
       <label className="check">
         <input type="checkbox" checked={usePresharedKey} disabled={busy || !serverVersions} onChange={e => setPsk(e.target.checked)} /> PresharedKey
       </label>
       {!serverVersions && <p className="hint">Версия скрипта не определена. Применится настройка сервера.</p>}
       {hasDefaultPresharedKey && usePresharedKey && <p className="hint">Применится настройка сервера. Обычно PresharedKey включён.</p>}
-      <button className="primary full" disabled={busy}>Добавить</button>
+      {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
+      <ActionButton className="primary full" disabled={busy} pending={isPending("add")} during="Добавляем…">Добавить</ActionButton>
     </form></div>}
 
-    {editClient && <div className="modal-backdrop"><form className="modal small" onSubmit={modifyClient}><div className="modal-head"><div><p className="eyebrow">{editClient}</p><h2>Изменить конфигурацию</h2></div><button type="button" className="icon-button" onClick={() => setEditClient(null)}>×</button></div><label>Параметр<select value={editParameter} onChange={e => setEditParameter(e.target.value)}><option>DNS</option><option>Endpoint</option><option>AllowedIPs</option><option>PersistentKeepalive</option></select></label><label>Новое значение<input autoFocus required placeholder={editParameter === "DNS" ? "1.1.1.1,1.0.0.1" : editParameter === "PersistentKeepalive" ? "25" : "Значение"} value={editValue} onChange={e => setEditValue(e.target.value)} /></label><p className="modal-note">После изменения скрипт автоматически обновит QR-код и vpn:// URI.</p><button className="primary full" disabled={busy}>Сохранить</button></form></div>}
+    {editClient && <div className="modal-backdrop"><form className="modal small" onSubmit={modifyClient}>
+      <div className="modal-head"><div><p className="eyebrow">{editClient}</p><h2>Изменить конфигурацию</h2></div><button type="button" className="icon-button" disabled={busy} onClick={() => setEditClient(null)}>×</button></div>
+      <label>Параметр<select disabled={busy} value={editParameter} onChange={e => setEditParameter(e.target.value)}><option>DNS</option><option>Endpoint</option><option>AllowedIPs</option><option>PersistentKeepalive</option></select></label>
+      <label>Новое значение<input disabled={busy} autoFocus required placeholder={editParameter === "DNS" ? "1.1.1.1,1.0.0.1" : editParameter === "PersistentKeepalive" ? "25" : "Значение"} value={editValue} onChange={e => setEditValue(e.target.value)} /></label>
+      <p className="modal-note">После изменения скрипт автоматически обновит QR-код и vpn:// URI.</p>
+      {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
+      <ActionButton className="primary full" disabled={busy} pending={isPending("modify")} during="Сохраняем…">Сохранить</ActionButton>
+    </form></div>}
 
-    {clientFiles && <div className="modal-backdrop"><div className="modal files-modal"><div className="modal-head"><div><p className="eyebrow">{clientFiles.client}</p><h2>Файлы клиента</h2></div><button className="icon-button" onClick={() => setClientFiles(null)}>×</button></div>{filesBusy ? <div className="files-loading"><i className="spinner dark" />Получаем файлы с сервера…</div> : <div className="client-files-grid"><div className="qr-card">{clientFiles.qr && <img src={`data:image/png;base64,${clientFiles.qr.base64}`} alt={`QR ${clientFiles.client}`} />}<strong>QR-код</strong>{clientFiles.qr && <button className="secondary" onClick={() => saveRemoteFile(clientFiles.qr!)}>Сохранить PNG</button>}</div><div className="file-texts">{clientFiles.conf && <section><div><strong>{clientFiles.conf.name}</strong><button onClick={() => navigator.clipboard.writeText(decodeText(clientFiles.conf!.base64))}>Копировать</button><button onClick={() => saveRemoteFile(clientFiles.conf!)}>Сохранить</button></div><pre>{decodeText(clientFiles.conf.base64)}</pre></section>}{clientFiles.vpnuri && <section><div><strong>vpn:// URI</strong><button onClick={() => navigator.clipboard.writeText(decodeText(clientFiles.vpnuri!.base64))}>Копировать</button><button onClick={() => saveRemoteFile(clientFiles.vpnuri!)}>Сохранить</button></div><pre>{decodeText(clientFiles.vpnuri.base64)}</pre></section>}</div></div>}{savedPath && <div className="saved-file"><span>✓</span><div><strong>Файл сохранён</strong><small>{savedPath}</small></div><button className="secondary" onClick={() => revealItemInDir(savedPath)}>Показать в Finder</button></div>}</div></div>}
+    {clientFiles && <div className="modal-backdrop"><div className="modal files-modal">
+      <div className="modal-head"><div><p className="eyebrow">{clientFiles.client}</p><h2>Файлы клиента</h2></div><button type="button" className="icon-button" disabled={busy} onClick={() => setClientFiles(null)}>×</button></div>
+      {filesBusy ? <div className="files-loading" role="status"><i className="spinner dark" aria-hidden="true" />Получаем файлы с сервера…</div> : <div className="client-files-grid">
+        <div className="qr-card">
+          {clientFiles.qr && <img src={`data:image/png;base64,${clientFiles.qr.base64}`} alt={`QR ${clientFiles.client}`} />}
+          <strong>QR-код</strong>
+          {clientFiles.qr && <ActionButton className="secondary" disabled={busy} pending={isPending("save-file", clientFiles.qr.name)} during="Сохраняем…" onClick={() => saveClientFile(clientFiles.qr!)}>Сохранить PNG</ActionButton>}
+        </div>
+        <div className="file-texts">
+          {clientFiles.conf && <section><div><strong>{clientFiles.conf.name}</strong><button disabled={busy} onClick={() => navigator.clipboard.writeText(decodeText(clientFiles.conf!.base64))}>Копировать</button><ActionButton disabled={busy} pending={isPending("save-file", clientFiles.conf.name)} during="Сохраняем…" onClick={() => saveClientFile(clientFiles.conf!)}>Сохранить</ActionButton></div><pre>{decodeText(clientFiles.conf.base64)}</pre></section>}
+          {clientFiles.vpnuri && <section><div><strong>vpn:// URI</strong><button disabled={busy} onClick={() => navigator.clipboard.writeText(decodeText(clientFiles.vpnuri!.base64))}>Копировать</button><ActionButton disabled={busy} pending={isPending("save-file", clientFiles.vpnuri.name)} during="Сохраняем…" onClick={() => saveClientFile(clientFiles.vpnuri!)}>Сохранить</ActionButton></div><pre>{decodeText(clientFiles.vpnuri.base64)}</pre></section>}
+        </div>
+      </div>}
+      {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
+      {savedPath && <div className="saved-file"><span>✓</span><div><strong>Файл сохранён</strong><small>{savedPath}</small></div><button className="secondary" disabled={busy} onClick={() => revealItemInDir(savedPath)}>Показать в Finder</button></div>}
+    </div></div>}
 
-    {confirmation && <div className="modal-backdrop"><div className="modal small"><div className="confirm-icon">!</div><div className="confirm-copy"><h2>{confirmation.title}</h2><p>{confirmation.message}</p></div><div className="confirm-actions"><button className="secondary" onClick={() => setConfirmation(null)}>Отмена</button><button className="danger solid" onClick={executeConfirmation}>Продолжить</button></div></div></div>}
+    {confirmation && <div className="modal-backdrop"><div className="modal small"><div className="confirm-icon">!</div><div className="confirm-copy"><h2>{confirmation.title}</h2><p>{confirmation.message}</p></div><div className="confirm-actions"><button className="secondary" disabled={busy} onClick={() => setConfirmation(null)}>Отмена</button><ActionButton className="danger solid" disabled={busy} pending={isPending(confirmation.action)} during="Выполняем…" onClick={executeConfirmation}>Продолжить</ActionButton></div></div></div>}
   </div>
 }
 
