@@ -8,6 +8,7 @@ import "./App.css";
 type Profile = { host: string; port: number; user: string; identityFile: string; privateKey: string; useSudo: boolean; scriptPath: string };
 type Client = Record<string, unknown> & { name: string; ip?: string; client_ipv6?: string; clientIpv6?: string; status?: string };
 type Result = { success: boolean; exitCode: number; stdout: string; stderr: string; displayCommand: string };
+type ServerVersions = { script_version: string; common_version: string | null };
 type Page = "overview" | "clients" | "stats" | "backups" | "check" | "diagnose" | "module" | "restart";
 type Confirmation = { action: "restart" | "repair-module" | "remove" | "restore" | "delete-backup" | "regen-all"; title: string; message: string; payload?: string };
 type StatRow = { name: string; ip?: string; rx: number; tx: number; last_handshake?: number; status?: string };
@@ -72,7 +73,7 @@ function App() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [page, setPage] = useState<Page>("overview");
   const [busy, setBusy] = useState(false);
-  const [connected, setConnected] = useState(false);
+  const [server, setServer] = useState<{ profile: Profile; versions: ServerVersions | null } | null>(null);
   const [output, setOutput] = useState("Выберите операцию в меню слева.");
   const [lastCommand, setLastCommand] = useState("");
   const [notice, setNotice] = useState<{ kind: "success" | "error" | "busy"; text: string } | null>(null);
@@ -106,6 +107,8 @@ function App() {
   }, []);
 
   const activeCount = useMemo(() => clients.filter(c => ["Активен", "Недавно", "active", "recent"].includes(String(c.status ?? ""))).length, [clients]);
+  const connected = server?.profile === profile;
+  const serverVersions = connected ? server.versions : null;
 
   async function run(request: Record<string, unknown>, destination?: Page): Promise<Result> {
     if (destination) setPage(destination);
@@ -136,12 +139,23 @@ function App() {
           if (match) expiryByName.set(match[1], match[2]);
         }
       }
+      let versions = serverVersions;
+      if (!connected || destination === "overview") {
+        setBusy(true);
+        try {
+          versions = await invoke<ServerVersions | null>("detect_server_version", { profile });
+        } catch {
+          versions = null;
+        } finally {
+          setBusy(false);
+        }
+      }
       setClients(jsonClients.map(client => ({ ...client, expiry_display: expiryByName.get(client.name) ?? client.expiry_display })));
-      setConnected(true); setShowSettings(false); setSelected(new Set());
+      setServer({ profile, versions }); setShowSettings(false); setSelected(new Set());
       if (profile.identityFile) saveProfile();
     } catch (error) {
       const message = explainConnectionError(String(error).replace(/^Error:\s*/, ""));
-      setConnected(false); setConnectionError(message); setOutput(`Ошибка подключения или чтения списка:\n${message}`);
+      setServer(null); setConnectionError(message); setOutput(`Ошибка подключения или чтения списка:\n${message}`);
     }
   }
 
@@ -282,7 +296,7 @@ function App() {
       {page === "overview" ? <>
         <section className="metrics"><article><span className="metric-icon green">✓</span><div><small>Состояние</small><strong>{connected ? "Подключён" : "Нет связи"}</strong></div></article><article><span className="metric-icon blue">♙</span><div><small>Всего клиентов</small><strong>{clients.length}</strong></div></article><article><span className="metric-icon violet">⌁</span><div><small>Активны сейчас</small><strong>{activeCount}</strong></div></article></section>
         <section className="overview-grid"><button onClick={() => navigate("check")}><span>✓</span><div><strong>Проверить сервер</strong><small>Сервис, порт, firewall и forwarding</small></div></button><button onClick={() => navigate("stats")}><span>⌁</span><div><strong>Посмотреть статистику</strong><small>Трафик и последние подключения</small></div></button><button onClick={() => navigate("backups")}><span>↻</span><div><strong>Создать резервную копию</strong><small>Конфиги, ключи и сроки клиентов</small></div></button></section>
-        <section className="panel server-card"><div className="panel-title"><div><h2>Текущее подключение</h2><p>Параметры активного SSH-сеанса</p></div></div><dl><div><dt>Сервер</dt><dd>{connected ? profile.host : "Не подключено"}</dd></div><div><dt>Пользователь</dt><dd>{profile.user}</dd></div><div><dt>Скрипт</dt><dd className="mono">{profile.scriptPath}</dd></div></dl></section>
+        <section className="panel server-card"><div className="panel-title"><div><h2>Текущее подключение</h2><p>Параметры активного SSH-сеанса</p></div></div><dl><div><dt>Сервер</dt><dd>{connected ? profile.host : "Не подключено"}</dd></div><div><dt>Пользователь</dt><dd>{profile.user}</dd></div><div><dt>Скрипт</dt><dd className="mono">{profile.scriptPath}</dd></div><div><dt>Версия скрипта</dt><dd>{serverVersions?.script_version ?? (connected ? "Не определена" : "—")}</dd></div>{serverVersions?.common_version && <div><dt>Версия библиотеки</dt><dd>{serverVersions.common_version}</dd></div>}</dl></section>
       </> : page === "clients" ? <>
         <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions"><button className="secondary" onClick={() => setConfirmation({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", message: "Будут обновлены .conf, QR-коды и vpn:// URI всех существующих клиентов. После изменения серверных настроек новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>{selected.size > 0 && <><button className="secondary" onClick={regenerateSelected}>Только выбранные</button><button className="danger" onClick={() => setConfirmation({ action: "remove", title: "Удалить клиентов?", message: [...selected].join(", ") })}>Удалить ({selected.size})</button></>}</div></div>
           <div className="table-wrap"><table><thead><tr><th></th><th>Имя</th><th>IPv4</th><th>IPv6</th><th>Статус</th><th>Срок действия</th><th></th></tr></thead><tbody>{clients.length ? clients.map(client => <tr key={client.name}><td><input type="checkbox" checked={selected.has(client.name)} onChange={() => toggle(client.name)} /></td><td><strong>{client.name}</strong></td><td className="mono">{String(client.ip ?? "—")}</td><td className="mono">{String(client.client_ipv6 ?? client.clientIpv6 ?? "—")}</td><td><span className="status">{String(client.status ?? "Нет данных")}</span></td><td>{expiryText(client)}</td><td><div className="row-actions"><button className="row-action" onClick={() => openClientFiles(client.name)}>Файлы</button><button className="row-action" onClick={() => setEditClient(client.name)}>Изменить</button></div></td></tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody></table></div>

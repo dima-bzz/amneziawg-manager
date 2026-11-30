@@ -132,6 +132,55 @@ struct CommandResult {
     display_command: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct ServerVersions {
+    script_version: String,
+    common_version: Option<String>,
+}
+
+impl ServerVersions {
+    fn from_check(stdout: &str) -> Option<Self> {
+        let versions: Self = serde_json::from_str(stdout).ok()?;
+        if !is_script_version(&versions.script_version) {
+            return None;
+        }
+        Some(Self {
+            common_version: versions
+                .common_version
+                .filter(|version| is_script_version(version)),
+            ..versions
+        })
+    }
+
+    fn from_help(stdout: &str) -> Option<Self> {
+        let header = stdout.lines().find(|line| !line.trim().is_empty())?.trim();
+        let (title, version) = header.strip_suffix(')')?.rsplit_once(" (v")?;
+        let known_title = matches!(
+            title,
+            "Скрипт управления AmneziaWG"
+                | "Скрипт управления AmneziaWG 2.0"
+                | "AmneziaWG management script"
+                | "AmneziaWG 2.0 management script"
+        );
+        (known_title && is_script_version(version)).then(|| Self {
+            script_version: version.into(),
+            common_version: None,
+        })
+    }
+}
+
+fn is_script_version(version: &str) -> bool {
+    let Some((major, rest)) = version.split_once('.') else {
+        return false;
+    };
+    let Some((minor, patch)) = rest.split_once('.') else {
+        return false;
+    };
+    [major, minor, patch]
+        .into_iter()
+        .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()) && part.parse::<u32>().is_ok())
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RemoteFile {
@@ -392,21 +441,41 @@ fn execute_ssh(profile: &SshProfile, remote_command: &str) -> Result<Output, Str
 
 #[tauri::command]
 fn run_manage(profile: SshProfile, request: ManageRequest) -> Result<CommandResult, String> {
-    let path = script_path(&profile)?;
-    let manage_args = build_manage_args(&request)?;
+    execute_manage(&profile, &build_manage_args(&request)?)
+}
+
+fn execute_manage(profile: &SshProfile, manage_args: &[String]) -> Result<CommandResult, String> {
+    let path = script_path(profile)?;
     let mut remote_parts = Vec::new();
     if profile.use_sudo && profile.user != "root" {
         remote_parts.extend(["sudo".to_string(), "-n".to_string()]);
     }
     remote_parts.extend(["bash".to_string(), shell_quote(path)]);
     remote_parts.extend(manage_args.iter().map(|arg| shell_quote(arg)));
-    let output = execute_ssh(&profile, &remote_parts.join(" "))?;
+    let output = execute_ssh(profile, &remote_parts.join(" "))?;
     Ok(CommandResult {
         success: output.status.success(),
         exit_code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         display_command: format!("manage_amneziawg.sh {}", manage_args.join(" ")),
+    })
+}
+
+#[tauri::command]
+fn detect_server_version(profile: SshProfile) -> Result<Option<ServerVersions>, String> {
+    let check = execute_manage(&profile, &["--json".into(), "check".into()])?;
+    if let Some(versions) = ServerVersions::from_check(&check.stdout) {
+        return Ok(Some(versions));
+    }
+    if check.exit_code == 255 {
+        return Ok(None);
+    }
+    let help = execute_manage(&profile, &["help".into()])?;
+    Ok(if help.success {
+        ServerVersions::from_help(&help.stdout)
+    } else {
+        None
     })
 }
 
@@ -550,6 +619,7 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
             run_manage,
+            detect_server_version,
             read_client_file,
             list_backups,
             read_backup,
@@ -614,5 +684,33 @@ mod tests {
     #[test]
     fn quotes_single_quotes_for_remote_shell() {
         assert_eq!(shell_quote("a'b"), "'a'\"'\"'b'");
+    }
+
+    #[test]
+    fn reads_versions_from_failed_health_check() {
+        let versions = ServerVersions::from_check(
+            r#"{"command":"check","ok":false,"script_version":"6.4.0","common_version":"6.4.1"}"#,
+        )
+        .unwrap();
+        assert_eq!(versions.script_version, "6.4.0");
+        assert_eq!(versions.common_version.as_deref(), Some("6.4.1"));
+        assert!(ServerVersions::from_check(r#"{"command":"check","ok":false,"rc":1}"#).is_none());
+    }
+
+    #[test]
+    fn reads_legacy_help_headers_in_both_languages() {
+        for header in [
+            "Скрипт управления AmneziaWG",
+            "Скрипт управления AmneziaWG 2.0",
+            "AmneziaWG management script",
+            "AmneziaWG 2.0 management script",
+        ] {
+            let help = format!("\n{header} (v5.19.0)\nUsage: ...");
+            let versions = ServerVersions::from_help(&help).unwrap();
+            assert_eq!(versions.script_version, "5.19.0");
+            assert!(versions.common_version.is_none());
+        }
+        assert!(ServerVersions::from_help("Other script (v5.19.0)").is_none());
+        assert!(ServerVersions::from_help("AmneziaWG management script (v5.19)").is_none());
     }
 }
