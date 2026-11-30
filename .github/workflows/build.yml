@@ -1,0 +1,252 @@
+name: Build Desktop
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Universal
+            platform: macos-15
+            artifact: macos-universal
+            args: --target universal-apple-darwin --bundles app,dmg
+
+          - name: Linux x64
+            platform: ubuntu-22.04
+            artifact: linux-x64
+            args: --bundles deb,rpm,appimage
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libfuse2 \
+            patchelf \
+            xdg-utils \
+            file
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install macOS targets
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build application
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
+        run: pnpm tauri build ${{ matrix.args }}
+
+      - name: Upload macOS artifacts
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Linux artifacts
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/rpm/*.rpm
+            src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Prepare release files
+        shell: bash
+        run: |
+          mkdir -p dist
+
+          find artifacts -type f \
+            \( -name "*.dmg" \
+            -o -name "*.deb" \
+            -o -name "*.rpm" \
+            -o -name "*.AppImage" \) \
+            -exec cp {} dist/ \;
+
+          # Verify that all expected packages exist
+          for extension in dmg deb rpm AppImage; do
+            compgen -G "dist/*.${extension}" > /dev/null || {
+              echo "Missing package: ${extension}"
+              exit 1
+            }
+          done
+
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+
+          ls -lh
+
+      - name: Get application version
+        id: version
+        shell: bash
+        run: |
+          VERSION=$(jq -er '.version' \
+            src-tauri/tauri.conf.json)
+
+          TAG="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          PREVIOUS_TAG=$(gh release list \
+            --exclude-drafts \
+            --exclude-pre-releases \
+            --limit 1 \
+            --json tagName \
+            --jq '.[0].tagName // empty')
+
+          if [ -n "$PREVIOUS_TAG" ]; then
+            git fetch origin tag "$PREVIOUS_TAG"
+
+            if ! git merge-base --is-ancestor "$PREVIOUS_TAG" HEAD; then
+              echo "Previous release is not an ancestor of HEAD"
+              exit 1
+            fi
+
+            RANGE="${PREVIOUS_TAG}..HEAD"
+          else
+            RANGE="HEAD"
+          fi
+
+          {
+            echo "## What's Changed"
+            echo
+
+            if [ -n "$(git log "$RANGE" --no-merges --oneline)" ]; then
+              git log "$RANGE" \
+                --no-merges \
+                --pretty=format:'- %s (%h)'
+            else
+              echo "- No new commits. Rebuild only."
+            fi
+
+            echo
+            echo
+            echo "## Downloads"
+            echo
+            echo "| Platform | Architecture | Package |"
+            echo "|---|---|---|"
+            echo "| macOS | Intel / Apple Silicon | DMG |"
+            echo "| Linux | x86_64 | DEB |"
+            echo "| Linux | x86_64 | RPM |"
+            echo "| Linux | x86_64 | AppImage |"
+
+            echo
+            echo "## Notes"
+            echo
+            echo "- macOS builds are ad-hoc signed."
+            echo "- Apple notarization is not included."
+            echo "- Linux requires OpenSSH client."
+            echo "- SHA-256 checksums are included."
+            echo "- Windows is not supported yet."
+
+            if [ -n "$PREVIOUS_TAG" ]; then
+              echo
+              echo "## Full Changelog"
+              echo
+              echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREVIOUS_TAG}...${GITHUB_SHA}"
+            fi
+
+            echo
+            echo "## Build information"
+            echo
+            echo "- Commit: ${GITHUB_SHA}"
+            echo "- Build: ${GITHUB_RUN_NUMBER}"
+            echo "- [GitHub Actions run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+
+          } > release-notes.md
+
+          cat release-notes.md
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          gh release create "$TAG" \
+            dist/* \
+            --target "$GITHUB_SHA" \
+            --title "AmneziaWG Manager v${VERSION} (Build ${GITHUB_RUN_NUMBER})" \
+            --notes-file release-notes.md \
+            --latest
