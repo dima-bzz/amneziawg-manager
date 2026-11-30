@@ -12,6 +12,12 @@ type Client = ClientStatus & ClientExpiry & { name: string; ip?: string; client_
 type ExpiryAction = "set" | "extend" | "clear";
 type ExpiryEditor = { client: string; current: ClientExpiry; action: ExpiryAction; duration: string };
 type ClientOperationResult = { name: string; status: string };
+type BlockRuReport = { command: "block-ru"; enabled: boolean; in_force: boolean; active: boolean; rule: boolean; rule_first: boolean; networks: number; changed: boolean };
+type NetworkReport = BlockRuReport
+  | { command: "port"; old: number; new: number; changed: boolean; init_synced: boolean | null; regenerated: number | null; failed: number | null }
+  | { command: "exit-ip"; exit_ip: string; changed: boolean };
+type NetworkChange = { action: "port"; listenPort: number } | { action: "exit-ip"; exitIp: string } | { action: "block-ru"; blockRuAction: "on" | "off" };
+type NetworkStatus = { port: number | null; portError: string | null; exitIp: string | null; exitIpOnInterface: boolean | null; block: BlockRuReport | null; blockError: string | null; output: string };
 type ManageReport = {
   ok: boolean;
   error: string | null;
@@ -21,6 +27,7 @@ type ManageReport = {
   rollback_complete: boolean | null;
   expires_at: number | null;
   expires_at_error: string | null;
+  network: NetworkReport | null;
 };
 type Result = { success: boolean; exitCode: number; stdout: string; stderr: string; displayCommand: string; report: ManageReport | null; health: ServerHealth | null };
 type ServerVersions = { script_version: string; common_version: string | null };
@@ -34,29 +41,35 @@ type ServerHealth = {
   protocol: string | null;
   protocol_error: string | null;
   versions: ServerVersions | null;
+  exit_ip: { address: string; on_interface: boolean } | null;
 };
-type Page = "overview" | "clients" | "stats" | "backups" | "check" | "diagnose" | "module" | "restart";
+type Page = "overview" | "clients" | "stats" | "backups" | "check" | "diagnose" | "module" | "restart" | "network";
 type Confirmation =
   | { action: "restart" | "repair-module" | "remove" | "restore" | "delete-backup" | "regen-all"; title: string; message: string; payload?: string }
-  | { action: "reset-routes"; title: string; message: string; clientNames?: string[] };
-type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "add" | "modify" | "expiry-read" | "expiry" | "regen-selected" | "backup" | "client-files" | "download-backup" | "copy-file" | "save-file";
+  | { action: "reset-routes"; title: string; message: string; clientNames?: string[] }
+  | (NetworkChange & { title: string; message: string });
+type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "add" | "modify" | "expiry-read" | "expiry" | "regen-selected" | "backup" | "client-files" | "download-backup" | "copy-file" | "save-file" | "block-ru-update";
 type StatRow = ClientStatus & { name: string; ip?: string; rx: number; tx: number; last_handshake?: number };
 type Backup = { name: string; path: string; size: number; modifiedAt: number };
 type RemoteFile = { name: string; mimeType: string; base64: string };
 type ClientArtifact = {
-  kind: "conf" | "qr" | "vpnuri";
+  kind: "conf" | "qr" | "vpnuri" | "vpnqr";
   label: string;
+  image: boolean;
   result: PromiseSettledResult<{ file: RemoteFile; text: string }>;
 };
 type SavedProfile = Omit<Profile, "privateKey"> & { id: string; name: string };
 
 const initialProfile: Profile = { host: "", port: 22, user: "root", identityFile: "", privateKey: "", useSudo: false, scriptPath: "/root/awg/manage_amneziawg.sh" };
 const clientArtifactTypes = [
-  { kind: "conf", label: "Конфигурация (.conf)" },
-  { kind: "qr", label: "QR-код" },
-  { kind: "vpnuri", label: "Ссылка vpn://" },
+  { kind: "conf", label: "Конфигурация (.conf)", image: false },
+  { kind: "qr", label: "QR для AmneziaWG", image: true },
+  { kind: "vpnuri", label: "Ссылка vpn://", image: false },
+  { kind: "vpnqr", label: "QR для Amnezia VPN (vpn://)", image: true },
 ] as const;
-const jsonResultActions = new Set(["add", "remove", "regen", "modify", "backup", "restore", "check", "restart", "repair-module", "expiry"]);
+const emptyNetworkStatus: NetworkStatus = { port: null, portError: null, exitIp: null, exitIpOnInterface: null, block: null, blockError: null, output: "" };
+const networkActions = new Set(["port", "exit-ip", "block-ru"]);
+const jsonResultActions = new Set(["add", "remove", "regen", "modify", "backup", "restore", "check", "restart", "repair-module", "expiry", ...networkActions]);
 const pageMeta: Record<Page, { eyebrow: string; title: string; description: string }> = {
   overview: { eyebrow: "СЕРВЕР AMNEZIAWG", title: "Управление VPN", description: "Состояние сервера и клиенты" },
   clients: { eyebrow: "УПРАВЛЕНИЕ ДОСТУПОМ", title: "Клиенты", description: "Устройства с доступом к VPN" },
@@ -66,6 +79,7 @@ const pageMeta: Record<Page, { eyebrow: string; title: string; description: stri
   diagnose: { eyebrow: "ОБСЛУЖИВАНИЕ", title: "Диагностика", description: "Расширенная самопроверка AmneziaWG" },
   module: { eyebrow: "ОБСЛУЖИВАНИЕ", title: "Модуль AmneziaWG", description: "Результат восстановления модуля ядра" },
   restart: { eyebrow: "ОБСЛУЖИВАНИЕ", title: "Перезапуск", description: "Результат перезапуска сервиса" },
+  network: { eyebrow: "СЕТЬ", title: "Настройки сети", description: "UDP-порт VPN, адрес выхода и правила доступа" },
 };
 
 function expiryText(client: ClientExpiry): string {
@@ -113,6 +127,15 @@ const operationStatuses = new Map([
 
 function describeOperation(result: Result, expectsJson: boolean): string {
   if (result.health) return result.success ? "Проверка завершена: проблем не обнаружено" : "Проверка завершена: обнаружены проблемы";
+  const network = result.report?.network;
+  if (network?.command === "port") {
+    if (network.changed && !result.success) return `UDP-порт уже изменён на ${network.new}, но не все конфиги перевыпущены. С ошибкой: ${network.failed ?? "неизвестно"}.`;
+    if (result.success && network.changed) return `UDP-порт изменён на ${network.new}. Перевыпущено конфигов: ${network.regenerated ?? "—"}.`;
+    if (result.success) return network.init_synced ? `Порт ${network.new} записан в awgsetup_cfg.init.` : `UDP-порт остался прежним: ${network.new}.`;
+  }
+  if (network?.command === "exit-ip" && result.success) {
+    return network.exit_ip ? `Адрес выхода: ${network.exit_ip}.` : "Отдельный адрес выхода выключен.";
+  }
   if (result.success) return "Операция успешно выполнена";
   const report = result.report;
   const messages = [report?.error || (expectsJson && !report
@@ -176,12 +199,66 @@ function ServerHealthPanel({ health, versions, output }: { health: ServerHealth;
     ["Версия скрипта", versions?.script_version ?? "—"],
     ["Версия библиотеки", versions?.common_version ?? "—"],
   ];
+  if (health.exit_ip) info.push(["Адрес выхода", health.exit_ip.address]);
   return <section className="panel result-panel">
     <div className="panel-title"><h2>Состояние сервера</h2></div>
     <dl className="health-grid">{info.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
     {port.init_mismatch && <p className="health-warning">Настройка порта в awgsetup_cfg.init отсутствует или не совпадает с ListenPort.</p>}
+    {health.exit_ip?.on_interface === false && <p className="health-warning">Настроенный адрес выхода отсутствует на сетевых интерфейсах сервера.</p>}
     <details className="health-details"><summary>Вывод проверки</summary><pre>{output}</pre></details>
   </section>;
+}
+
+function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChange, onUpdateBlock }: {
+  status: NetworkStatus;
+  busy: boolean;
+  supportsBlockRu: boolean;
+  updatingBlock: boolean;
+  onChange: (change: NetworkChange) => void;
+  onUpdateBlock: () => void;
+}) {
+  const [port, setPort] = useState("");
+  const [exitIp, setExitIp] = useState("");
+  const block = status.block;
+  return <>
+    <section className="panel network-panel">
+      <div className="panel-title"><div><h2>UDP-порт VPN</h2><p>Порт, указанный в конфигурации сервера</p></div></div>
+      <div className="network-panel-body">
+        <p>Текущий порт: <strong>{status.port === 0 ? "Не определён" : status.port ?? "—"}</strong></p>
+        {status.portError && <p className="inline-error">{status.portError}</p>}
+        <form className="network-form" onSubmit={event => { event.preventDefault(); onChange({ action: "port", listenPort: Number(port) }); }}>
+          <label>Новый порт<input disabled={busy} type="number" min="1" max="65535" required value={port} onChange={event => setPort(event.target.value)} /></label>
+          <button className="secondary" disabled={busy}>Изменить порт</button>
+        </form>
+      </div>
+    </section>
+    <section className="panel network-panel">
+      <div className="panel-title"><div><h2>Адрес выхода</h2><p>Отдельный IPv4, с которого трафик клиентов выходит в интернет</p></div></div>
+      <div className="network-panel-body">
+        <p>Текущий адрес: <strong>{status.exitIp === null ? (busy ? "—" : "Не удалось определить") : status.exitIp || "Отдельный адрес не настроен"}</strong></p>
+        {status.exitIpOnInterface === false && <p className="inline-error">Настроенный адрес отсутствует на сетевых интерфейсах сервера.</p>}
+        <p>Адрес должен быть назначен внешнему интерфейсу сервера.</p>
+        <form className="network-form" onSubmit={event => { event.preventDefault(); onChange({ action: "exit-ip", exitIp: exitIp.trim() }); }}>
+          <label>IPv4-адрес<input disabled={busy} required placeholder="203.0.113.7" value={exitIp} onChange={event => setExitIp(event.target.value)} /></label>
+          <button className="secondary" disabled={busy || !exitIp.trim()}>Задать адрес</button>
+          {status.exitIp && <button className="secondary" type="button" disabled={busy} onClick={() => onChange({ action: "exit-ip", exitIp: "off" })}>Выключить</button>}
+        </form>
+      </div>
+    </section>
+    {supportsBlockRu && <section className="panel network-panel">
+      <div className="panel-title"><div><h2>Доступ к российским IPv4-адресам</h2><p>Запрет исходящего трафика клиентов VPN в российские IPv4-сети</p></div></div>
+      <div className="network-panel-body">
+        <p>Запрет: <strong>{block ? (block.in_force ? "Действует" : block.enabled ? "Включён, но не действует" : "Выключен") : "Состояние неизвестно"}</strong></p>
+        {block && <p>Сетей в списке: {block.networks} · Служба: {block.active ? "активна" : "неактивна"} · Правило: {block.rule ? (block.rule_first ? "в приоритете" : "может быть обойдено предыдущими правилами") : "отсутствует"}</p>}
+        {status.blockError && <p className="inline-error">{status.blockError}</p>}
+        <div className="selection-actions">
+          <button className="secondary" disabled={busy || !block} onClick={() => onChange({ action: "block-ru", blockRuAction: block?.enabled ? "off" : "on" })}>{block?.enabled ? "Снять запрет" : "Включить запрет"}</button>
+          <ActionButton className="secondary" disabled={busy || !block?.active} pending={updatingBlock} during="Обновляем список…" onClick={onUpdateBlock}>Обновить список сетей</ActionButton>
+        </div>
+      </div>
+    </section>}
+    {status.output && <section className="panel result-panel"><details className="health-details"><summary>Вывод сетевой команды</summary><pre>{status.output}</pre></details></section>}
+  </>;
 }
 
 function App() {
@@ -194,7 +271,7 @@ function App() {
   const [server, setServer] = useState<{ profile: Profile; versions: ServerVersions | null } | null>(null);
   const [output, setOutput] = useState("Выберите операцию в меню слева.");
   const [lastCommand, setLastCommand] = useState("");
-  const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ kind: "success" | "error" | "warning"; text: string } | null>(null);
   const [operationResults, setOperationResults] = useState<ClientOperationResult[]>([]);
   const [showSettings, setShowSettings] = useState(true);
   const [connectionError, setConnectionError] = useState("");
@@ -204,6 +281,7 @@ function App() {
   const [allowedIps, setAllowedIps] = useState("");
   const [expiryEditor, setExpiryEditor] = useState<ExpiryEditor | null>(null);
   const [serverHealth, setServerHealth] = useState<ServerHealth | null>(null);
+  const [networkStatus, setNetworkStatus] = useState<NetworkStatus>(emptyNetworkStatus);
   const [psk, setPsk] = useState<boolean | null>(null);
   const [editClient, setEditClient] = useState<string | null>(null);
   const [editParameter, setEditParameter] = useState("DNS");
@@ -246,11 +324,14 @@ function App() {
   const supportsExpiry = supportsVersion(serverVersions, 6, 4);
   const supportsAddRoutes = supportsVersion(serverVersions, 5, 32);
   const supportsRouteReset = supportsVersion(serverVersions, 5, 19, 1);
+  const supportsNetwork = supportsVersion(serverVersions, 6, 3);
+  const supportsBlockRu = supportsVersion(serverVersions, 6, 3, 10);
   const canExtendExpiry = typeof expiryEditor?.current.expires_at === "number" && !expiryEditor.current.expires_at_error;
   const busy = pending !== null;
   const filesBusy = pending?.action === "client-files";
-  const qrResult = clientFiles?.artifacts.find(artifact => artifact.kind === "qr")?.result;
-  const qrFile = qrResult?.status === "fulfilled" ? qrResult.value.file : null;
+  const qrFiles = clientFiles?.artifacts.flatMap(({ image, label, result }) =>
+    image && result.status === "fulfilled" ? [{ label, file: result.value.file }] : []
+  ) ?? [];
   const saveProgress = writingFile ? "Сохраняем…" : "Выбираем место…";
 
   function isPending(action: PendingAction, item?: string): boolean {
@@ -279,9 +360,10 @@ function App() {
     setOperationResults([]);
     try {
       const received = await invoke<Result>("run_manage", { profile, request: { ...request, json } });
-      const result = { ...received, success: received.success && (!json || received.report?.ok === true) };
+      const incompleteNetworkReport = json && networkActions.has(request.action) && received.report?.ok === true && !received.report.network;
+      const result = { ...received, success: received.success && !incompleteNetworkReport && (!json || received.report?.ok === true) };
       setLastCommand(result.displayCommand); setOutput(formatOutput(result));
-      setNotice({ kind: result.success ? "success" : "error", text: describeOperation(result, json) });
+      setNotice({ kind: result.success ? "success" : "error", text: incompleteNetworkReport ? "Сервер вернул неполный отчёт о сетевой операции" : describeOperation(result, json) });
       setOperationResults(result.report?.results ?? []);
       return result;
     } catch (error) {
@@ -319,6 +401,7 @@ function App() {
       setClients(jsonClients.map(client => ({ ...client, status: clientStatus(client), expiry_display: expiryByName.get(client.name) })));
       setSelected(new Set());
       if (!quiet) {
+        if (!connected) setNetworkStatus(emptyNetworkStatus);
         setServer({ profile, versions }); setShowSettings(false);
         if (profile.identityFile) saveProfile();
       }
@@ -339,6 +422,11 @@ function App() {
     return perform(target, async () => {
       if (target === "clients") { await refresh("clients"); return }
       if (target === "backups") { setPage("backups"); await loadBackups(); return }
+      if (target === "network") {
+        setPage("network");
+        await Promise.all([readNetworkHealth(), supportsBlockRu ? readBlockRu() : Promise.resolve()]);
+        return;
+      }
       if (target === "check") setServerHealth(null);
       const result = await run({ action: target }, target);
       if (target === "check") {
@@ -352,6 +440,71 @@ function App() {
         } catch { setStats([]) }
       }
     });
+  }
+
+  async function readNetworkHealth() {
+    try {
+      const result = await invoke<Result>("run_manage", { profile, request: { action: "check", json: true } });
+      if (!result.health) throw new Error(result.report?.error || `Проверка сервера: код ${result.exitCode}`);
+      const { port, exit_ip: exitIp } = result.health;
+      setNetworkStatus(current => ({
+        ...current, port: port.number, portError: null,
+        exitIp: exitIp?.address ?? (result.success ? "" : null), exitIpOnInterface: exitIp?.on_interface ?? null,
+      }));
+    } catch (error) {
+      setNetworkStatus(current => ({ ...current, exitIp: null, exitIpOnInterface: null, portError: `Не удалось проверить настройки VPN: ${String(error)}` }));
+    }
+  }
+
+  async function readBlockRu() {
+    try {
+      const result = await invoke<Result>("run_manage", { profile, request: { action: "block-ru", blockRuAction: "status", json: true } });
+      const block = result.report?.network;
+      if (!result.success || !result.report?.ok || block?.command !== "block-ru") {
+        throw new Error(result.report?.error || `Проверка запрета: код ${result.exitCode}`);
+      }
+      setNetworkStatus(current => ({ ...current, block, blockError: null }));
+    } catch (error) {
+      setNetworkStatus(current => ({ ...current, block: null, blockError: `Не удалось проверить запрет: ${String(error)}` }));
+    }
+  }
+
+  function confirmNetworkChange(change: NetworkChange) {
+    if (change.action === "port") {
+      setConfirmation({ ...change, title: `Установить UDP-порт ${change.listenPort}?`, message: "При смене порта VPN перезапустится, конфиги всех клиентов будут перевыпущены. Обновите внешний фаервол или проброс порта, если они используются." });
+    } else if (change.action === "exit-ip") {
+      const title = change.exitIp === "off" ? "Выключить отдельный адрес выхода?" : `Задать адрес выхода ${change.exitIp}?`;
+      setConfirmation({ ...change, title, message: "VPN перезапустится. Конфиги клиентов менять не потребуется." });
+    } else {
+      const enabling = change.blockRuAction === "on";
+      setConfirmation({ ...change, title: enabling ? "Запретить выход на российские IPv4-адреса?" : "Снять запрет на российские IPv4-адреса?", message: enabling ? "Клиенты VPN потеряют доступ к российским IPv4-сетям, в том числе к DNS-серверам в этих сетях." : "Правило запрета для клиентов VPN будет снято." });
+    }
+  }
+
+  async function applyNetworkChange(change: NetworkChange | { action: "block-ru"; blockRuAction: "update" }) {
+    const result = await run(change, "network");
+    const report = result.report?.network;
+    setNetworkStatus(current => ({ ...current, output: formatOutput(result) }));
+
+    if (change.action === "port") {
+      if (report?.command === "port") setNetworkStatus(current => ({ ...current, port: report.new }));
+      await readNetworkHealth();
+    } else if (change.action === "exit-ip") {
+      if (result.success && report?.command === "exit-ip") {
+        setNetworkStatus(current => ({ ...current, exitIp: report.exit_ip, exitIpOnInterface: report.exit_ip ? true : null }));
+      } else {
+        await readNetworkHealth();
+      }
+    } else if (result.success && report?.command === "block-ru") {
+      setNetworkStatus(current => ({ ...current, block: report, blockError: null }));
+      if (change.blockRuAction === "update") {
+        setNotice(report.changed ? { kind: "success", text: "Список сетей обновлён" } : { kind: "warning", text: "Свежий список не получен. Фактическое состояние запрета показано ниже." });
+      } else if (report.enabled && !report.in_force) {
+        setNotice({ kind: "warning", text: "Запрет включён, но сейчас не действует" });
+      }
+    } else {
+      await readBlockRu();
+    }
   }
 
   function saveProfile() {
@@ -395,9 +548,9 @@ function App() {
       setCopiedFile(null);
       setSavedFile(null);
       setClientFiles({ client, artifacts: [] });
-      const results = await Promise.allSettled(clientArtifactTypes.map(async ({ kind }) => {
+      const results = await Promise.allSettled(clientArtifactTypes.map(async ({ kind, image }) => {
         const file = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: kind });
-        return { file, text: kind === "qr" ? "" : decodeText(file.base64) };
+        return { file, text: image ? "" : decodeText(file.base64) };
       }));
       const artifacts = clientArtifactTypes.map((file, index) => ({ ...file, result: results[index] }));
       setClientFiles({ client, artifacts });
@@ -508,6 +661,10 @@ function App() {
           await runClientOperation({ action: "regen", clientNames: confirmation.clientNames, resetRoutes: true });
           return;
         }
+        if (confirmation.action === "port" || confirmation.action === "exit-ip" || confirmation.action === "block-ru") {
+          await applyNetworkChange(confirmation);
+          return;
+        }
         const { action, message, payload } = confirmation;
         if (action === "remove") {
           if (selected.size > 0) await runClientOperation({ action: "remove", clientNames: [...selected] });
@@ -549,6 +706,7 @@ function App() {
       <div className="brand"><span className="brand-mark">A</span><div><strong>AmneziaWG</strong><small>Manager</small></div></div>
       <nav>
         {(["overview", "clients", "stats", "backups", "check", "diagnose"] as Page[]).map((item, index) => <button key={item} className={`nav-item ${page === item ? "active" : ""}`} onClick={() => navigate(item)} disabled={busy} aria-busy={isPending(item) || undefined}><span>{isPending(item) ? <i className="button-spinner" aria-hidden="true" /> : ["◫", "♙", "⌁", "↻", "✓", "◇"][index]}</span>{pageMeta[item].title}</button>)}
+        {supportsNetwork && <button className={`nav-item ${page === "network" ? "active" : ""}`} onClick={() => navigate("network")} disabled={busy} aria-busy={isPending("network") || undefined}><span>{isPending("network") ? <i className="button-spinner" aria-hidden="true" /> : "⇄"}</span>Настройки сети</button>}
         <div className="nav-separator" />
         <button className={`nav-item ${page === "module" ? "active" : ""}`} onClick={() => setConfirmation({ action: "repair-module", title: "Восстановить модуль?", message: "Будут проверены заголовки ядра, DKMS и сервис AmneziaWG." })} disabled={busy}><span>⚒</span>Восстановить модуль</button>
         <button className={`nav-item ${page === "restart" ? "active" : ""}`} onClick={() => setConfirmation({ action: "restart", title: "Перезапустить сервис?", message: "Текущие VPN-соединения кратковременно прервутся." })} disabled={busy}><span>↯</span>Перезапустить сервис</button>
@@ -561,6 +719,7 @@ function App() {
         <div className="header-actions">
           {(page === "overview" || page === "clients") && <ActionButton className="secondary" onClick={() => perform("refresh", () => refresh(page))} disabled={busy} pending={isPending("refresh")} during="Обновляем…">↻ Обновить</ActionButton>}
           {(page === "check" || page === "diagnose") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy} pending={isPending(page)} during="Проверяем…">↻ Обновить</ActionButton>}
+          {page === "network" && <ActionButton className="secondary" onClick={() => navigate("network")} disabled={busy} pending={isPending("network")} during="Обновляем…">↻ Обновить</ActionButton>}
           {page === "clients" && <button className="primary" onClick={() => { setPsk(null); setNotice(null); setShowAdd(true) }} disabled={busy}>＋ Добавить клиента</button>}
         </div>
       </header>
@@ -620,8 +779,11 @@ function App() {
         }) : backupError ? <div className="inline-error" role="alert"><strong>Не удалось загрузить резервные копии</strong><pre>{backupError}</pre></div>
           : <div className="empty">{isPending("backups") ? "Загружаем резервные копии…" : "Резервные копии не найдены"}</div>}</div>
       </section>
+      : page === "network" ? <NetworkSettings status={networkStatus} busy={busy} supportsBlockRu={supportsBlockRu}
+        updatingBlock={isPending("block-ru-update")} onChange={confirmNetworkChange}
+        onUpdateBlock={() => perform("block-ru-update", () => applyNetworkChange({ action: "block-ru", blockRuAction: "update" }))} />
       : page === "check" && !busy && serverHealth ? <ServerHealthPanel health={serverHealth} versions={serverVersions} output={output} />
-      : <section className="panel result-panel"><div className="panel-title"><div><h2>Ответ сервера</h2><p>{lastCommand || "Команда ещё не запускалась"}</p></div>{busy && <i className="spinner dark" />}</div><pre>{busy ? "Ожидаем ответ сервера…" : output}</pre></section>}
+      : <section className="panel result-panel"><div className="panel-title"><div><h2>Ответ сервера</h2><p>{lastCommand || "Команда ещё не запускалась"}</p></div>{busy && <i className="spinner dark" />}</div>{(!busy || page !== "check") && <pre>{busy ? "Ожидаем ответ сервера…" : output}</pre>}</section>}
     </main>
 
     {showSettings && <div className="modal-backdrop connection-backdrop"><form className="modal connection-modal" onSubmit={e => { e.preventDefault(); perform("connect", () => refresh("overview")) }}>
@@ -676,15 +838,15 @@ function App() {
       <div className="modal-head"><div><p className="eyebrow">{clientFiles.client}</p><h2>Файлы клиента</h2></div><button type="button" className="icon-button" disabled={busy} onClick={() => setClientFiles(null)}>×</button></div>
       {filesBusy ? <div className="files-loading" role="status"><i className="spinner dark" aria-hidden="true" />Получаем файлы с сервера…</div> : <>
         {clientFiles.artifacts.some(artifact => artifact.result.status === "fulfilled") &&
-          <div className={`client-files-grid${qrFile ? "" : " without-qr"}`}>
-            {qrFile && <div className="qr-card">
-              <img src={`data:image/png;base64,${qrFile.base64}`} alt={`QR ${clientFiles.client}`} />
-              <strong>QR-код</strong>
-              <ActionButton className="secondary" disabled={busy} pending={isPending("save-file", qrFile.name)} during={saveProgress} onClick={() => saveClientFile(qrFile)}>{savedFile?.name === qrFile.name ? "Сохранено" : "Сохранить PNG"}</ActionButton>
-            </div>}
+          <div className={`client-files-grid${qrFiles.length ? "" : " without-qr"}`}>
+            {qrFiles.length > 0 && <div className="file-qr-cards">{qrFiles.map(({ label, file }) => <div className="qr-card" key={file.name}>
+              <img src={`data:image/png;base64,${file.base64}`} alt={label} />
+              <strong>{label}</strong>
+              <ActionButton className="secondary" disabled={busy} pending={isPending("save-file", file.name)} during={saveProgress} onClick={() => saveClientFile(file)}>{savedFile?.name === file.name ? "Сохранено" : "Сохранить PNG"}</ActionButton>
+            </div>)}</div>}
             <div className="file-texts">
-              {clientFiles.artifacts.map(({ kind, label, result }) => {
-                if (kind === "qr" || result.status === "rejected") return null;
+              {clientFiles.artifacts.map(({ kind, label, image, result }) => {
+                if (image || result.status === "rejected") return null;
                 const { file, text } = result.value;
                 return <section key={kind}><div>
                   <strong>{kind === "conf" ? file.name : label}</strong>

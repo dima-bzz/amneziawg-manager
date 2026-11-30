@@ -4,7 +4,7 @@ use std::{
     fs::{self, OpenOptions},
     hash::{Hash, Hasher},
     io::Write,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -122,6 +122,9 @@ struct ManageRequest {
     psk: Option<PskMode>,
     allowed_ips: Option<String>,
     reset_routes: Option<bool>,
+    listen_port: Option<u16>,
+    exit_ip: Option<String>,
+    block_ru_action: Option<BlockRuAction>,
     carrier: Option<String>,
     backup_path: Option<String>,
     verbose: Option<bool>,
@@ -142,6 +145,15 @@ enum ExpiryAction {
     Set,
     Extend,
     Clear,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum BlockRuAction {
+    Status,
+    On,
+    Off,
+    Update,
 }
 
 #[derive(Debug, Serialize)]
@@ -168,6 +180,34 @@ struct ManageReport {
     rollback_complete: Option<bool>,
     expires_at: Option<i64>,
     expires_at_error: Option<String>,
+    #[serde(skip_deserializing)]
+    network: Option<NetworkReport>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "command", rename_all = "kebab-case")]
+enum NetworkReport {
+    Port {
+        old: u16,
+        new: u16,
+        changed: bool,
+        init_synced: Option<bool>,
+        regenerated: Option<u32>,
+        failed: Option<u32>,
+    },
+    ExitIp {
+        exit_ip: String,
+        changed: bool,
+    },
+    BlockRu {
+        enabled: bool,
+        in_force: bool,
+        active: bool,
+        rule: bool,
+        rule_first: bool,
+        networks: u32,
+        changed: bool,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -194,6 +234,14 @@ struct ServerHealth {
     protocol_error: Option<String>,
     #[serde(skip_deserializing)]
     versions: Option<ServerVersions>,
+    #[serde(skip_deserializing)]
+    exit_ip: Option<ExitIpHealth>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExitIpHealth {
+    address: Ipv4Addr,
+    on_interface: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -443,6 +491,9 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
                 | "restart"
                 | "repair-module"
                 | "expiry"
+                | "port"
+                | "exit-ip"
+                | "block-ru"
         ) {
             return Err("Для этой команды нельзя запросить JSON-отчёт".into());
         }
@@ -538,6 +589,37 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
                 }
                 _ => return Err("Для этого действия срок указывать не нужно".into()),
             }
+        }
+        "port" => {
+            let port = request
+                .listen_port
+                .filter(|port| *port != 0)
+                .ok_or("Укажите UDP-порт от 1 до 65535")?;
+            args.extend(["port".into(), port.to_string()]);
+        }
+        "exit-ip" => {
+            let value = request
+                .exit_ip
+                .as_deref()
+                .ok_or("Укажите IPv4-адрес выхода или off")?;
+            let address = if value == "off" {
+                value.to_owned()
+            } else {
+                value
+                    .parse::<Ipv4Addr>()
+                    .map_err(|_| "Укажите IPv4-адрес выхода или off")?
+                    .to_string()
+            };
+            args.extend(["exit-ip".into(), address]);
+        }
+        "block-ru" => {
+            let action = match request.block_ru_action.unwrap_or(BlockRuAction::Status) {
+                BlockRuAction::Status => "status",
+                BlockRuAction::On => "on",
+                BlockRuAction::Off => "off",
+                BlockRuAction::Update => "update",
+            };
+            args.extend(["block-ru".into(), action.into()]);
         }
         "modify" => {
             let client = request.client.as_deref().ok_or("Не указан клиент")?;
@@ -637,21 +719,53 @@ fn run_manage(profile: SshProfile, request: ManageRequest) -> Result<CommandResu
     if request.json == Some(true) {
         result.report = parse_manage_report(&request.action, &result.stdout);
         if request.action == "check" && result.report.is_some() {
-            result.health = parse_server_health(&result.stdout);
+            result.health = parse_server_health(&result.stdout, &result.stderr);
         }
     }
     Ok(result)
 }
 
 fn parse_manage_report(action: &str, stdout: &str) -> Option<ManageReport> {
-    let report: ManageReport = serde_json::from_str(stdout).ok()?;
-    (report.command == action).then_some(report)
+    let mut report: ManageReport = serde_json::from_str(stdout).ok()?;
+    if report.command != action {
+        return None;
+    }
+    if matches!(action, "port" | "exit-ip" | "block-ru") {
+        report.network = serde_json::from_str(stdout).ok();
+    }
+    Some(report)
 }
 
-fn parse_server_health(stdout: &str) -> Option<ServerHealth> {
+fn parse_server_health(stdout: &str, stderr: &str) -> Option<ServerHealth> {
     let mut health: ServerHealth = serde_json::from_str(stdout).ok()?;
     health.versions = ServerVersions::from_check(stdout);
+    health.exit_ip = parse_checked_exit_ip(stderr);
     Some(health)
+}
+
+fn parse_checked_exit_ip(stderr: &str) -> Option<ExitIpHealth> {
+    // The check JSON does not include the exit IP; the address is logged in stderr.
+    let mut messages = stderr.lines().filter_map(|line| {
+        let (_, entry) = line.strip_prefix('[')?.split_once("] ")?;
+        let (level, message) = entry.split_once(": ")?;
+        matches!(level, "INFO" | "WARN" | "ERROR").then_some(message.trim())
+    });
+    messages.find(|message| matches!(*message, "Адрес выхода:" | "Exit address:"))?;
+    let (address, status) = messages.next()?.strip_prefix("- ")?.split_once(' ')?;
+    let on_interface = match status {
+        "на интерфейсе сервера." | "is on a server interface." => true,
+        status
+            if status.starts_with("нет на интерфейсах сервера:")
+                || status.starts_with("is not on any server interface:") =>
+        {
+            false
+        }
+        _ => return None,
+    };
+    Some(ExitIpHealth {
+        address: address.parse().ok()?,
+        on_interface,
+    })
 }
 
 fn execute_manage(profile: &SshProfile, manage_args: &[String]) -> Result<CommandResult, String> {
@@ -710,6 +824,7 @@ fn read_client_file(
         "conf" => ("conf", "text/plain"),
         "qr" => ("png", "image/png"),
         "vpnuri" => ("vpnuri", "text/plain"),
+        "vpnqr" => ("vpnuri.png", "image/png"),
         _ => return Err("Этот тип файла не разрешён".into()),
     };
     let file_name = format!("{client}.{extension}");
@@ -894,6 +1009,9 @@ mod tests {
             psk: None,
             allowed_ips: None,
             reset_routes: None,
+            listen_port: None,
+            exit_ip: None,
+            block_ru_action: None,
             carrier: None,
             backup_path: None,
             verbose: None,
@@ -1029,7 +1147,7 @@ mod tests {
             "clients": {"total": 2},
             "firewall": {"ufw_active": false, "port_allowed": false}
         });
-        let legacy = parse_server_health(&check.to_string()).unwrap();
+        let legacy = parse_server_health(&check.to_string(), "").unwrap();
         assert!(!legacy.service.active);
         assert!(legacy.versions.is_none());
         assert!(legacy.port.init_mismatch.is_none());
@@ -1038,11 +1156,125 @@ mod tests {
         check["protocol"] = "3.1".into();
         check["port"]["source"] = "listen_port".into();
         check["port"]["init_mismatch"] = true.into();
-        let current = parse_server_health(&check.to_string()).unwrap();
+        let current = parse_server_health(&check.to_string(), "").unwrap();
         assert_eq!(current.versions.unwrap().script_version, "6.4.0");
         assert_eq!(current.port.source.as_deref(), Some("listen_port"));
         assert_eq!(current.port.init_mismatch, Some(true));
         assert_eq!(current.protocol.as_deref(), Some("3.1"));
+    }
+
+    #[test]
+    fn reads_a_configured_exit_ip_from_ru_and_en_check_diagnostics() {
+        let russian = concat!(
+            "[2026-11-30 15:48:25] INFO: Адрес выхода:\n",
+            "[2026-11-30 15:48:25] INFO:  - 203.0.113.7 на интерфейсе сервера.\n",
+        );
+        let english = concat!(
+            "[2026-11-30 15:48:25] INFO: Exit address:\n",
+            "[2026-11-30 15:48:25] ERROR:  - 203.0.113.7 is not on any server interface: client traffic still leaves\n",
+        );
+        let address = Ipv4Addr::new(203, 0, 113, 7);
+        let active = parse_checked_exit_ip(russian).unwrap();
+        assert_eq!(active.address, address);
+        assert!(active.on_interface);
+        let missing = parse_checked_exit_ip(english).unwrap();
+        assert_eq!(missing.address, address);
+        assert!(!missing.on_interface);
+        assert!(parse_checked_exit_ip(
+            "[2026-11-30 15:48:25] INFO:  - 203.0.113.7 is on a server interface."
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn validates_network_command_arguments() {
+        let mut port = request("port");
+        port.json = Some(true);
+        port.listen_port = Some(0);
+        assert!(build_manage_args(&port).is_err());
+        port.listen_port = Some(65535);
+        assert_eq!(
+            build_manage_args(&port).unwrap(),
+            ["--no-color", "--yes", "--json", "port", "65535"]
+        );
+
+        let mut exit = request("exit-ip");
+        for (input, valid) in [
+            ("203.0.113.7", true),
+            ("off", true),
+            ("203.0.113.256", false),
+            ("2001:db8::1", false),
+        ] {
+            exit.exit_ip = Some(input.into());
+            let args = build_manage_args(&exit);
+            assert_eq!(args.is_ok(), valid);
+            if let Ok(args) = args {
+                assert_eq!(&args[2..], ["exit-ip", input]);
+            }
+        }
+
+        let mut block = request("block-ru");
+        assert_eq!(
+            &build_manage_args(&block).unwrap()[2..],
+            ["block-ru", "status"]
+        );
+        for (action, arg) in [
+            (BlockRuAction::On, "on"),
+            (BlockRuAction::Off, "off"),
+            (BlockRuAction::Update, "update"),
+        ] {
+            block.block_ru_action = Some(action);
+            assert_eq!(&build_manage_args(&block).unwrap()[2..], ["block-ru", arg]);
+        }
+    }
+
+    #[test]
+    fn distinguishes_changed_port_with_failed_profiles_from_a_rollback_error() {
+        let changed = parse_manage_report("port", r#"{"command":"port","ok":false,"old":51820,"new":51821,"changed":true,"regenerated":7,"failed":2}"#).unwrap();
+        assert!(!changed.ok);
+        assert!(matches!(
+            changed.network,
+            Some(NetworkReport::Port {
+                old: 51820,
+                new: 51821,
+                changed: true,
+                regenerated: Some(7),
+                failed: Some(2),
+                ..
+            })
+        ));
+
+        let rollback = parse_manage_report("port", r#"{"command":"port","ok":false,"error":"restart on the new port failed, rolled back","rc":1}"#).unwrap();
+        assert!(!rollback.ok);
+        assert!(rollback.network.is_none());
+        assert_eq!(
+            rollback.error.as_deref(),
+            Some("restart on the new port failed, rolled back")
+        );
+    }
+
+    #[test]
+    fn keeps_block_effectiveness_independent_of_a_fresh_network_list() {
+        let report = parse_manage_report("block-ru", r#"{"command":"block-ru","ok":true,"enabled":true,"in_force":true,"active":true,"rule":true,"rule_first":true,"networks":100,"changed":false}"#).unwrap();
+        assert!(report.ok);
+        assert!(matches!(
+            report.network,
+            Some(NetworkReport::BlockRu {
+                enabled: true,
+                in_force: true,
+                networks: 100,
+                changed: false,
+                ..
+            })
+        ));
+        let off = parse_manage_report(
+            "exit-ip",
+            r#"{"command":"exit-ip","ok":true,"exit_ip":"","changed":true}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(off.network, Some(NetworkReport::ExitIp { exit_ip, changed: true }) if exit_ip.is_empty())
+        );
     }
 
     #[test]
