@@ -7,7 +7,10 @@ import "./App.css";
 
 type Profile = { host: string; port: number; user: string; identityFile: string; privateKey: string; useSudo: boolean; scriptPath: string };
 type ClientStatus = { status?: string; status_code?: string };
-type Client = ClientStatus & { name: string; ip?: string; client_ipv6?: string; clientIpv6?: string; expires_at?: number | null; expires_at_error?: string | null; expiry_display?: string };
+type ClientExpiry = { expires_at?: number | null; expires_at_error?: string | null; expiry_display?: string };
+type Client = ClientStatus & ClientExpiry & { name: string; ip?: string; client_ipv6?: string; clientIpv6?: string };
+type ExpiryAction = "set" | "extend" | "clear";
+type ExpiryEditor = { client: string; current: ClientExpiry; action: ExpiryAction; duration: string };
 type ClientOperationResult = { name: string; status: string };
 type ManageReport = {
   ok: boolean;
@@ -16,12 +19,27 @@ type ManageReport = {
   applied: boolean | null;
   rolled_back: boolean | null;
   rollback_complete: boolean | null;
+  expires_at: number | null;
+  expires_at_error: string | null;
 };
-type Result = { success: boolean; exitCode: number; stdout: string; stderr: string; displayCommand: string; report: ManageReport | null };
+type Result = { success: boolean; exitCode: number; stdout: string; stderr: string; displayCommand: string; report: ManageReport | null; health: ServerHealth | null };
 type ServerVersions = { script_version: string; common_version: string | null };
+type ServerHealth = {
+  service: { unit: string; active: boolean };
+  interface: { name: string; present: boolean; mtu: number | null; addresses: string[] };
+  port: { number: number; listening: boolean; source: string | null; init_mismatch: boolean | null };
+  module: { loaded: boolean; version: string | null };
+  clients: { total: number };
+  firewall: { ufw_active: boolean; port_allowed: boolean };
+  protocol: string | null;
+  protocol_error: string | null;
+  versions: ServerVersions | null;
+};
 type Page = "overview" | "clients" | "stats" | "backups" | "check" | "diagnose" | "module" | "restart";
-type Confirmation = { action: "restart" | "repair-module" | "remove" | "restore" | "delete-backup" | "regen-all"; title: string; message: string; payload?: string };
-type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "add" | "modify" | "regen-selected" | "backup" | "client-files" | "download-backup" | "copy-file" | "save-file";
+type Confirmation =
+  | { action: "restart" | "repair-module" | "remove" | "restore" | "delete-backup" | "regen-all"; title: string; message: string; payload?: string }
+  | { action: "reset-routes"; title: string; message: string; clientNames?: string[] };
+type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "add" | "modify" | "expiry-read" | "expiry" | "regen-selected" | "backup" | "client-files" | "download-backup" | "copy-file" | "save-file";
 type StatRow = ClientStatus & { name: string; ip?: string; rx: number; tx: number; last_handshake?: number };
 type Backup = { name: string; path: string; size: number; modifiedAt: number };
 type RemoteFile = { name: string; mimeType: string; base64: string };
@@ -38,7 +56,7 @@ const clientArtifactTypes = [
   { kind: "qr", label: "QR-код" },
   { kind: "vpnuri", label: "Ссылка vpn://" },
 ] as const;
-const jsonResultActions = new Set(["add", "remove", "regen", "modify", "backup", "restore", "restart", "repair-module"]);
+const jsonResultActions = new Set(["add", "remove", "regen", "modify", "backup", "restore", "check", "restart", "repair-module", "expiry"]);
 const pageMeta: Record<Page, { eyebrow: string; title: string; description: string }> = {
   overview: { eyebrow: "СЕРВЕР AMNEZIAWG", title: "Управление VPN", description: "Состояние сервера и клиенты" },
   clients: { eyebrow: "УПРАВЛЕНИЕ ДОСТУПОМ", title: "Клиенты", description: "Устройства с доступом к VPN" },
@@ -50,7 +68,7 @@ const pageMeta: Record<Page, { eyebrow: string; title: string; description: stri
   restart: { eyebrow: "ОБСЛУЖИВАНИЕ", title: "Перезапуск", description: "Результат перезапуска сервиса" },
 };
 
-function expiryText(client: Client): string {
+function expiryText(client: ClientExpiry): string {
   if (client.expires_at_error) return "Срок не читается";
   if (client.expires_at === undefined) return client.expiry_display ?? "Срок неизвестен";
   if (client.expires_at === null) return "Без срока";
@@ -94,6 +112,7 @@ const operationStatuses = new Map([
 ]);
 
 function describeOperation(result: Result, expectsJson: boolean): string {
+  if (result.health) return result.success ? "Проверка завершена: проблем не обнаружено" : "Проверка завершена: обнаружены проблемы";
   if (result.success) return "Операция успешно выполнена";
   const report = result.report;
   const messages = [report?.error || (expectsJson && !report
@@ -140,6 +159,31 @@ function ActionButton({ pending, during, disabled, children, ...props }: ButtonH
   </button>;
 }
 
+function ServerHealthPanel({ health, versions, output }: { health: ServerHealth; versions: ServerVersions | null; output: string }) {
+  const { service, port, module, firewall } = health;
+  const portSource = port.source === "listen_port" ? "ListenPort" : port.source === "init" ? "awgsetup_cfg.init" : null;
+  const info = [
+    ["SSH", "Доступен"],
+    ["Сервис", `${service.active ? "Активен" : "Неактивен"} · ${service.unit}`],
+    ["Интерфейс", health.interface.present ? `${health.interface.name}${health.interface.mtu ? ` · MTU ${health.interface.mtu}` : ""}` : "Отсутствует"],
+    ["Адреса интерфейса", health.interface.addresses.join(", ") || "—"],
+    ["UDP-порт", port.number ? `${port.number} · ${port.listening ? "прослушивается" : "не прослушивается"}` : "Не определён"],
+    ["Источник порта", portSource ?? "—"],
+    ["Модуль ядра", module.loaded ? `Загружен${module.version ? ` · ${module.version}` : ""}` : "Не загружен"],
+    ["UFW", firewall.ufw_active ? (port.number ? (firewall.port_allowed ? "Порт разрешён" : "Порт не разрешён") : "Включён") : "Выключен"],
+    ["Клиенты", health.clients.total],
+    ["Поколение протокола", health.protocol_error ? "Не удалось прочитать" : health.protocol ?? "—"],
+    ["Версия скрипта", versions?.script_version ?? "—"],
+    ["Версия библиотеки", versions?.common_version ?? "—"],
+  ];
+  return <section className="panel result-panel">
+    <div className="panel-title"><h2>Состояние сервера</h2></div>
+    <dl className="health-grid">{info.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+    {port.init_mismatch && <p className="health-warning">Настройка порта в awgsetup_cfg.init отсутствует или не совпадает с ListenPort.</p>}
+    <details className="health-details"><summary>Вывод проверки</summary><pre>{output}</pre></details>
+  </section>;
+}
+
 function App() {
   const [profile, setProfile] = useState(initialProfile);
   const [clients, setClients] = useState<Client[]>([]);
@@ -157,6 +201,9 @@ function App() {
   const [showAdd, setShowAdd] = useState(false);
   const [newNames, setNewNames] = useState("");
   const [expires, setExpires] = useState("");
+  const [allowedIps, setAllowedIps] = useState("");
+  const [expiryEditor, setExpiryEditor] = useState<ExpiryEditor | null>(null);
+  const [serverHealth, setServerHealth] = useState<ServerHealth | null>(null);
   const [psk, setPsk] = useState<boolean | null>(null);
   const [editClient, setEditClient] = useState<string | null>(null);
   const [editParameter, setEditParameter] = useState("DNS");
@@ -196,6 +243,10 @@ function App() {
   const serverVersions = connected ? server.versions : null;
   const hasDefaultPresharedKey = supportsVersion(serverVersions, 6, 3);
   const usePresharedKey = psk ?? hasDefaultPresharedKey;
+  const supportsExpiry = supportsVersion(serverVersions, 6, 4);
+  const supportsAddRoutes = supportsVersion(serverVersions, 5, 32);
+  const supportsRouteReset = supportsVersion(serverVersions, 5, 19, 1);
+  const canExtendExpiry = typeof expiryEditor?.current.expires_at === "number" && !expiryEditor.current.expires_at_error;
   const busy = pending !== null;
   const filesBusy = pending?.action === "client-files";
   const qrResult = clientFiles?.artifacts.find(artifact => artifact.kind === "qr")?.result;
@@ -288,7 +339,12 @@ function App() {
     return perform(target, async () => {
       if (target === "clients") { await refresh("clients"); return }
       if (target === "backups") { setPage("backups"); await loadBackups(); return }
+      if (target === "check") setServerHealth(null);
       const result = await run({ action: target }, target);
+      if (target === "check") {
+        setServerHealth(result.health);
+        if (connected && result.health?.versions) setServer({ profile, versions: result.health.versions });
+      }
       if (target === "stats" && result.success) {
         try {
           const rows: StatRow[] = JSON.parse(result.stdout);
@@ -394,12 +450,43 @@ function App() {
       ? (usePresharedKey ? "enabled" : "disabled")
       : null;
     return perform("add", async () => {
-      const result = await runClientOperation({ action: "add", clientNames: names, expires: expires || null, psk: pskOverride });
+      const result = await runClientOperation({
+        action: "add", clientNames: names, expires: expires || null, psk: pskOverride,
+        allowedIps: supportsAddRoutes ? allowedIps.trim() || null : null,
+      });
       if (result?.success || result?.report?.results.length) {
         const created = new Set(result.report?.results.filter(row => row.status === "created").map(row => row.name));
         setShowAdd(false);
         setNewNames(result.success ? "" : names.filter(name => !created.has(name)).join(" "));
+        if (result.success) setAllowedIps("");
       }
+    });
+  }
+
+  function openExpiry(client: Client) {
+    return perform("expiry-read", async () => {
+      const editor: ExpiryEditor = { client: client.name, current: client, action: "set", duration: "" };
+      setExpiryEditor(editor);
+      const result = await run({ action: "expiry", client: client.name }, "clients");
+      if (result.success && result.report) setExpiryEditor({ ...editor, current: result.report });
+    });
+  }
+
+  function saveExpiry(event: FormEvent) {
+    event.preventDefault();
+    if (!expiryEditor) return;
+    const { client, action, duration } = expiryEditor;
+    return perform("expiry", async () => {
+      const result = await runClientOperation({ action: "expiry", client, expiryAction: action, expires: action === "clear" ? null : duration.trim() });
+      if (result?.success) setExpiryEditor(null);
+    });
+  }
+
+  function confirmRouteReset() {
+    const clientNames = selected.size ? [...selected] : undefined;
+    setConfirmation({
+      action: "reset-routes", title: "Сбросить маршруты?", clientNames,
+      message: `Индивидуальные AllowedIPs будут заменены глобальными маршрутами сервера. Клиенты: ${clientNames?.join(", ") ?? "все"}. Обновлённые конфиги потребуется импортировать заново.`,
     });
   }
 
@@ -415,9 +502,13 @@ function App() {
 
   function executeConfirmation() {
     if (!confirmation) return;
-    const { action, message, payload } = confirmation;
-    return perform(action, async () => {
+    return perform(confirmation.action, async () => {
       try {
+        if (confirmation.action === "reset-routes") {
+          await runClientOperation({ action: "regen", clientNames: confirmation.clientNames, resetRoutes: true });
+          return;
+        }
+        const { action, message, payload } = confirmation;
         if (action === "remove") {
           if (selected.size > 0) await runClientOperation({ action: "remove", clientNames: [...selected] });
         } else if (action === "restore") {
@@ -493,12 +584,22 @@ function App() {
       </> : page === "clients" ? <>
         <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions">
           <button className="secondary" disabled={busy} onClick={() => setConfirmation({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", message: "Будут обновлены .conf, QR-коды и vpn:// URI всех существующих клиентов. После изменения серверных настроек новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>
+          {supportsRouteReset && <button className="secondary" disabled={busy} onClick={confirmRouteReset}>Сбросить маршруты</button>}
           {selected.size > 0 && <>
             <ActionButton className="secondary" disabled={busy} pending={isPending("regen-selected")} during="Перевыпускаем…" onClick={regenerateSelected}>Только выбранные</ActionButton>
             <button className="danger" disabled={busy} onClick={() => setConfirmation({ action: "remove", title: "Удалить клиентов?", message: [...selected].join(", ") })}>Удалить ({selected.size})</button>
           </>}
         </div></div>
-          <div className="table-wrap"><table><thead><tr><th></th><th>Имя</th><th>IPv4</th><th>IPv6</th><th>Статус</th><th>Срок действия</th><th></th></tr></thead><tbody>{clients.length ? clients.map(client => <tr key={client.name}><td><input type="checkbox" disabled={busy} checked={selected.has(client.name)} onChange={() => toggle(client.name)} /></td><td><strong>{client.name}</strong></td><td className="mono">{String(client.ip ?? "—")}</td><td className="mono">{String(client.client_ipv6 ?? client.clientIpv6 ?? "—")}</td><td><span className="status">{String(client.status ?? "Нет данных")}</span></td><td>{expiryText(client)}</td><td><div className="row-actions"><button className="row-action" disabled={busy} onClick={() => openClientFiles(client.name)}>Файлы</button><button className="row-action" disabled={busy} onClick={() => { setNotice(null); setEditClient(client.name) }}>Изменить</button></div></td></tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody></table></div>
+          <div className="table-wrap"><table>
+            <thead><tr><th></th><th>Имя</th><th>IPv4</th><th>IPv6</th><th>Статус</th><th>Срок действия</th><th></th></tr></thead>
+            <tbody>{clients.length ? clients.map(client => <tr key={client.name}>
+              <td><input type="checkbox" disabled={busy} checked={selected.has(client.name)} onChange={() => toggle(client.name)} /></td>
+              <td><strong>{client.name}</strong></td><td className="mono">{String(client.ip ?? "—")}</td><td className="mono">{String(client.client_ipv6 ?? client.clientIpv6 ?? "—")}</td>
+              <td><span className="status">{String(client.status ?? "Нет данных")}</span></td>
+              <td>{supportsExpiry ? <button className="row-action" disabled={busy} title="Изменить срок действия" onClick={() => openExpiry(client)}>{expiryText(client)}</button> : expiryText(client)}</td>
+              <td><div className="row-actions"><button className="row-action" disabled={busy} onClick={() => openClientFiles(client.name)}>Файлы</button><button className="row-action" disabled={busy} onClick={() => { setNotice(null); setEditClient(client.name) }}>Изменить</button></div></td>
+            </tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody>
+          </table></div>
         </section>
       </> : page === "stats" ? <section className="panel stats-panel"><div className="panel-title"><div><h2>Трафик клиентов</h2><p>Данные команды stats --json</p></div><ActionButton className="secondary" disabled={busy} pending={isPending("stats")} during="Обновляем…" onClick={() => navigate("stats")}>Обновить</ActionButton></div><div className="table-wrap"><table><thead><tr><th>Клиент</th><th>IP</th><th>Получено</th><th>Отправлено</th><th>Последний handshake</th><th>Статус</th></tr></thead><tbody>{stats.length ? stats.map(row => <tr key={row.name}><td><strong>{row.name}</strong></td><td className="mono">{row.ip ?? "—"}</td><td>{bytes(row.rx)}</td><td>{bytes(row.tx)}</td><td>{row.last_handshake ? new Date(row.last_handshake * 1000).toLocaleString("ru-RU") : "Никогда"}</td><td><span className="status">{row.status ?? "Нет данных"}</span></td></tr>) : <tr><td className="empty" colSpan={6}>{isPending("stats") ? "Загружаем статистику…" : "Статистика отсутствует"}</td></tr>}</tbody></table></div></section>
       : page === "backups" ? <section className="panel backups-panel">
@@ -519,6 +620,7 @@ function App() {
         }) : backupError ? <div className="inline-error" role="alert"><strong>Не удалось загрузить резервные копии</strong><pre>{backupError}</pre></div>
           : <div className="empty">{isPending("backups") ? "Загружаем резервные копии…" : "Резервные копии не найдены"}</div>}</div>
       </section>
+      : page === "check" && !busy && serverHealth ? <ServerHealthPanel health={serverHealth} versions={serverVersions} output={output} />
       : <section className="panel result-panel"><div className="panel-title"><div><h2>Ответ сервера</h2><p>{lastCommand || "Команда ещё не запускалась"}</p></div>{busy && <i className="spinner dark" />}</div><pre>{busy ? "Ожидаем ответ сервера…" : output}</pre></section>}
     </main>
 
@@ -539,6 +641,7 @@ function App() {
       <div className="modal-head"><h2>Добавить клиентов</h2><button type="button" className="icon-button" disabled={busy} onClick={() => setShowAdd(false)}>×</button></div>
       <label>Имена<input autoFocus required disabled={busy} placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">Разделяйте пробелом или запятой</span></label>
       <label>Срок действия<select disabled={busy} value={expires} onChange={e => setExpires(e.target.value)}><option value="">Без срока</option><option value="1h">1 час</option><option value="12h">12 часов</option><option value="1d">1 день</option><option value="7d">7 дней</option><option value="30d">30 дней</option><option value="4w">4 недели</option></select></label>
+      {supportsAddRoutes && <label>Маршруты (AllowedIPs)<input disabled={busy} value={allowedIps} onChange={e => setAllowedIps(e.target.value)} placeholder="192.0.2.0/24, 2001:db8::/32" /><span className="hint">Оставь пустым, чтобы использовать глобальные маршруты сервера.</span></label>}
       <label className="check">
         <input type="checkbox" checked={usePresharedKey} disabled={busy || !serverVersions} onChange={e => setPsk(e.target.checked)} /> PresharedKey
       </label>
@@ -546,6 +649,18 @@ function App() {
       {hasDefaultPresharedKey && usePresharedKey && <p className="hint">Применится настройка сервера. Обычно PresharedKey включён.</p>}
       {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
       <ActionButton className="primary full" disabled={busy} pending={isPending("add")} during="Добавляем…">Добавить</ActionButton>
+    </form></div>}
+
+    {expiryEditor && <div className="modal-backdrop"><form className="modal small" onSubmit={saveExpiry}>
+      <div className="modal-head"><div><p className="eyebrow">{expiryEditor.client}</p><h2>Срок действия</h2></div><button type="button" className="icon-button" aria-label="Закрыть" disabled={busy} onClick={() => setExpiryEditor(null)}>×</button></div>
+      <p className="modal-note" role="status">{isPending("expiry-read") ? "Запрашиваем текущий срок…" : `Текущий срок: ${expiryText(expiryEditor.current)}`}</p>
+      <label>Действие<select disabled={busy} value={expiryEditor.action} onChange={e => setExpiryEditor({ ...expiryEditor, action: e.target.value as ExpiryAction })}>
+        <option value="set">Задать срок от текущего момента</option><option value="extend" disabled={!canExtendExpiry}>Продлить</option><option value="clear">Снять ограничение по сроку</option>
+      </select></label>
+      {expiryEditor.action !== "clear" && <label>Длительность<input disabled={busy} required pattern="[1-9][0-9]{0,5}[hdw]" placeholder="Например, 7d" value={expiryEditor.duration} onChange={e => setExpiryEditor({ ...expiryEditor, duration: e.target.value })} /><span className="hint">h — часы, d — дни, w — недели.</span></label>}
+      <p className="hint">Ключи и конфиг клиента останутся прежними.</p>
+      {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
+      <ActionButton className="primary full" disabled={busy} pending={isPending("expiry")} during="Сохраняем…">Сохранить</ActionButton>
     </form></div>}
 
     {editClient && <div className="modal-backdrop"><form className="modal small" onSubmit={modifyClient}>

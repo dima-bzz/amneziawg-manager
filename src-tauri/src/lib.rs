@@ -4,6 +4,7 @@ use std::{
     fs::{self, OpenOptions},
     hash::{Hash, Hasher},
     io::Write,
+    net::IpAddr,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -117,7 +118,10 @@ struct ManageRequest {
     parameter: Option<String>,
     value: Option<String>,
     expires: Option<String>,
+    expiry_action: Option<ExpiryAction>,
     psk: Option<PskMode>,
+    allowed_ips: Option<String>,
+    reset_routes: Option<bool>,
     carrier: Option<String>,
     backup_path: Option<String>,
     verbose: Option<bool>,
@@ -131,6 +135,15 @@ enum PskMode {
     Disabled,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ExpiryAction {
+    Show,
+    Set,
+    Extend,
+    Clear,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CommandResult {
@@ -140,6 +153,7 @@ struct CommandResult {
     stderr: String,
     display_command: String,
     report: Option<ManageReport>,
+    health: Option<ServerHealth>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -152,6 +166,8 @@ struct ManageReport {
     applied: Option<bool>,
     rolled_back: Option<bool>,
     rollback_complete: Option<bool>,
+    expires_at: Option<i64>,
+    expires_at_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -160,10 +176,63 @@ struct ClientOperationResult {
     status: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct ServerVersions {
     script_version: String,
     common_version: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ServerHealth {
+    service: ServiceHealth,
+    interface: InterfaceHealth,
+    port: PortHealth,
+    module: ModuleHealth,
+    clients: ClientHealth,
+    firewall: FirewallHealth,
+    protocol: Option<String>,
+    protocol_error: Option<String>,
+    #[serde(skip_deserializing)]
+    versions: Option<ServerVersions>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ServiceHealth {
+    unit: String,
+    active: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct InterfaceHealth {
+    name: String,
+    present: bool,
+    mtu: Option<u32>,
+    addresses: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PortHealth {
+    number: u16,
+    listening: bool,
+    source: Option<String>,
+    init_mismatch: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ModuleHealth {
+    loaded: bool,
+    version: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ClientHealth {
+    total: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct FirewallHealth {
+    ufw_active: bool,
+    port_allowed: bool,
 }
 
 impl ServerVersions {
@@ -310,6 +379,38 @@ fn validate_manage_client(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_duration(duration: &str) -> Result<(), String> {
+    let mut chars = duration.chars();
+    let unit = chars.next_back();
+    let number = chars.as_str();
+    if !matches!(unit, Some('h' | 'd' | 'w'))
+        || !(1..=6).contains(&number.len())
+        || number.starts_with('0')
+        || !number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err("Укажите срок от 1 до 999999 с единицей h, d или w, например 7d".into());
+    }
+    Ok(())
+}
+
+fn validate_allowed_ips(value: &str) -> Result<(), String> {
+    let valid = value.split(',').all(|route| {
+        let Some((address, mask)) = route.trim().split_once('/') else {
+            return false;
+        };
+        let Ok(ip) = address.parse::<IpAddr>() else {
+            return false;
+        };
+        let max_mask = if ip.is_ipv4() { 32 } else { 128 };
+        mask.bytes().all(|byte| byte.is_ascii_digit())
+            && mask.parse::<u8>().is_ok_and(|mask| mask <= max_mask)
+    });
+    if !valid {
+        return Err("Укажите IPv4 или IPv6 сети в формате CIDR через запятую".into());
+    }
+    Ok(())
+}
+
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
@@ -341,6 +442,7 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
                 | "check"
                 | "restart"
                 | "repair-module"
+                | "expiry"
         ) {
             return Err("Для этой команды нельзя запросить JSON-отчёт".into());
         }
@@ -375,10 +477,12 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
             }
             if request.action == "add" {
                 if let Some(expires) = request.expires.as_deref().filter(|v| !v.is_empty()) {
-                    if !matches!(expires, "1h" | "12h" | "1d" | "7d" | "30d" | "4w") {
-                        return Err("Недопустимый срок действия".into());
-                    }
+                    validate_duration(expires)?;
                     args.push(format!("--expires={expires}"));
+                }
+                if let Some(routes) = request.allowed_ips.as_deref() {
+                    validate_allowed_ips(routes)?;
+                    args.push(format!("--allowed-ips={routes}"));
                 }
                 match &request.psk {
                     Some(PskMode::Enabled) => args.push("--psk".into()),
@@ -390,6 +494,9 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
             args.extend(names.iter().cloned());
         }
         "regen" => {
+            if request.reset_routes == Some(true) {
+                args.push("--reset-routes".into());
+            }
             args.push("regen".into());
             if let Some(names) = &request.client_names {
                 if names.is_empty() {
@@ -402,6 +509,34 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
             } else if let Some(client) = request.client.as_deref().filter(|name| !name.is_empty()) {
                 validate_manage_client(client)?;
                 args.push(client.into());
+            }
+        }
+        "expiry" => {
+            let client = request.client.as_deref().ok_or("Не указан клиент")?;
+            validate_manage_client(client)?;
+            args.extend(["expiry".into(), client.into()]);
+            match (
+                request.expiry_action.unwrap_or(ExpiryAction::Show),
+                request.expires.as_deref(),
+            ) {
+                (ExpiryAction::Show, None) => {}
+                (ExpiryAction::Clear, None) => args.push("clear".into()),
+                (action @ (ExpiryAction::Set | ExpiryAction::Extend), Some(duration)) => {
+                    validate_duration(duration)?;
+                    args.push(
+                        if matches!(action, ExpiryAction::Set) {
+                            "set"
+                        } else {
+                            "extend"
+                        }
+                        .into(),
+                    );
+                    args.push(duration.into());
+                }
+                (ExpiryAction::Set | ExpiryAction::Extend, None) => {
+                    return Err("Не указан срок действия".into())
+                }
+                _ => return Err("Для этого действия срок указывать не нужно".into()),
             }
         }
         "modify" => {
@@ -501,6 +636,9 @@ fn run_manage(profile: SshProfile, request: ManageRequest) -> Result<CommandResu
     let mut result = execute_manage(&profile, &build_manage_args(&request)?)?;
     if request.json == Some(true) {
         result.report = parse_manage_report(&request.action, &result.stdout);
+        if request.action == "check" && result.report.is_some() {
+            result.health = parse_server_health(&result.stdout);
+        }
     }
     Ok(result)
 }
@@ -508,6 +646,12 @@ fn run_manage(profile: SshProfile, request: ManageRequest) -> Result<CommandResu
 fn parse_manage_report(action: &str, stdout: &str) -> Option<ManageReport> {
     let report: ManageReport = serde_json::from_str(stdout).ok()?;
     (report.command == action).then_some(report)
+}
+
+fn parse_server_health(stdout: &str) -> Option<ServerHealth> {
+    let mut health: ServerHealth = serde_json::from_str(stdout).ok()?;
+    health.versions = ServerVersions::from_check(stdout);
+    Some(health)
 }
 
 fn execute_manage(profile: &SshProfile, manage_args: &[String]) -> Result<CommandResult, String> {
@@ -526,6 +670,7 @@ fn execute_manage(profile: &SshProfile, manage_args: &[String]) -> Result<Comman
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         display_command: format!("manage_amneziawg.sh {}", manage_args.join(" ")),
         report: None,
+        health: None,
     })
 }
 
@@ -745,7 +890,10 @@ mod tests {
             parameter: None,
             value: None,
             expires: None,
+            expiry_action: None,
             psk: None,
+            allowed_ips: None,
+            reset_routes: None,
             carrier: None,
             backup_path: None,
             verbose: None,
@@ -794,6 +942,107 @@ mod tests {
             build_manage_args(&input).unwrap(),
             ["--no-color", "--yes", "--json", "regen"]
         );
+    }
+
+    #[test]
+    fn builds_expiry_actions_and_checks_duration() {
+        let mut input = request("expiry");
+        input.json = Some(true);
+        input.client = Some("guest".into());
+        assert_eq!(
+            build_manage_args(&input).unwrap(),
+            ["--no-color", "--yes", "--json", "expiry", "guest"]
+        );
+
+        input.expiry_action = Some(ExpiryAction::Extend);
+        assert!(build_manage_args(&input).is_err());
+        for invalid in ["0d", "01d", "1000000d", "1m"] {
+            input.expires = Some(invalid.into());
+            assert!(build_manage_args(&input).is_err());
+        }
+        input.expires = Some("999999w".into());
+        assert_eq!(
+            &build_manage_args(&input).unwrap()[3..],
+            ["expiry", "guest", "extend", "999999w"]
+        );
+        input.expiry_action = Some(ExpiryAction::Set);
+        assert_eq!(
+            &build_manage_args(&input).unwrap()[3..],
+            ["expiry", "guest", "set", "999999w"]
+        );
+        input.expiry_action = Some(ExpiryAction::Clear);
+        assert!(build_manage_args(&input).is_err());
+        input.expires = None;
+        assert_eq!(
+            &build_manage_args(&input).unwrap()[3..],
+            ["expiry", "guest", "clear"]
+        );
+    }
+
+    #[test]
+    fn accepts_mixed_cidr_routes_and_resets_only_when_requested() {
+        let mut input = request("add");
+        input.client_names = Some(vec!["phone".into()]);
+        input.allowed_ips = Some("192.0.2.0/24, 2001:db8::/32".into());
+        assert_eq!(
+            build_manage_args(&input).unwrap(),
+            [
+                "--no-color",
+                "--yes",
+                "--allowed-ips=192.0.2.0/24, 2001:db8::/32",
+                "add",
+                "phone"
+            ]
+        );
+        for invalid in [
+            "192.0.2.0/33",
+            "2001:db8::/129",
+            "192.0.2.1",
+            "192.0.2.0/24,",
+        ] {
+            input.allowed_ips = Some(invalid.into());
+            assert!(build_manage_args(&input).is_err());
+        }
+
+        let mut regen = request("regen");
+        regen.reset_routes = Some(true);
+        regen.client_names = Some(vec!["phone".into()]);
+        assert_eq!(
+            build_manage_args(&regen).unwrap(),
+            ["--no-color", "--yes", "--reset-routes", "regen", "phone"]
+        );
+        regen.client_names = None;
+        assert_eq!(
+            build_manage_args(&regen).unwrap(),
+            ["--no-color", "--yes", "--reset-routes", "regen"]
+        );
+    }
+
+    #[test]
+    fn reads_failed_health_checks_with_or_without_newer_fields() {
+        let mut check = serde_json::json!({
+            "command": "check", "ok": false,
+            "service": {"unit": "awg-quick@awg0", "active": false},
+            "interface": {"name": "awg0", "present": false, "mtu": null, "addresses": []},
+            "port": {"number": 0, "listening": false},
+            "module": {"loaded": false},
+            "clients": {"total": 2},
+            "firewall": {"ufw_active": false, "port_allowed": false}
+        });
+        let legacy = parse_server_health(&check.to_string()).unwrap();
+        assert!(!legacy.service.active);
+        assert!(legacy.versions.is_none());
+        assert!(legacy.port.init_mismatch.is_none());
+
+        check["script_version"] = "6.4.0".into();
+        check["protocol"] = "3.1".into();
+        check["port"]["source"] = "listen_port".into();
+        check["port"]["init_mismatch"] = true.into();
+        let current = parse_server_health(&check.to_string()).unwrap();
+        assert_eq!(current.versions.unwrap().script_version, "6.4.0");
+        assert_eq!(current.port.source.as_deref(), Some("listen_port"));
+        assert_eq!(current.port.init_mismatch, Some(true));
+        assert_eq!(current.protocol.as_deref(), Some("3.1"));
     }
 
     #[test]
