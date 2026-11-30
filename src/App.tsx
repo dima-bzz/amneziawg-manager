@@ -6,12 +6,13 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import "./App.css";
 
 type Profile = { host: string; port: number; user: string; identityFile: string; privateKey: string; useSudo: boolean; scriptPath: string };
-type Client = Record<string, unknown> & { name: string; ip?: string; client_ipv6?: string; clientIpv6?: string; status?: string };
+type ClientStatus = { status?: string; status_code?: string };
+type Client = ClientStatus & { name: string; ip?: string; client_ipv6?: string; clientIpv6?: string; expires_at?: number | null; expires_at_error?: string | null; expiry_display?: string };
 type Result = { success: boolean; exitCode: number; stdout: string; stderr: string; displayCommand: string };
 type ServerVersions = { script_version: string; common_version: string | null };
 type Page = "overview" | "clients" | "stats" | "backups" | "check" | "diagnose" | "module" | "restart";
 type Confirmation = { action: "restart" | "repair-module" | "remove" | "restore" | "delete-backup" | "regen-all"; title: string; message: string; payload?: string };
-type StatRow = { name: string; ip?: string; rx: number; tx: number; last_handshake?: number; status?: string };
+type StatRow = ClientStatus & { name: string; ip?: string; rx: number; tx: number; last_handshake?: number };
 type Backup = { name: string; path: string; size: number; modifiedAt: number };
 type RemoteFile = { name: string; mimeType: string; base64: string };
 type SavedProfile = Omit<Profile, "privateKey"> & { id: string; name: string };
@@ -29,14 +30,34 @@ const pageMeta: Record<Page, { eyebrow: string; title: string; description: stri
 };
 
 function expiryText(client: Client): string {
-  const keys = ["expiry_display", "expiry_remaining", "expiryRemaining", "expires_in", "expiresIn", "expiry", "expires", "expires_at", "expiresAt", "expiration"];
-  for (const key of keys) {
-    const value = client[key];
-    if (value === undefined || value === null || value === "" || value === 0) continue;
-    if (typeof value === "number" && value > 1_000_000_000) return new Date(value * 1000).toLocaleString("ru-RU");
-    if (typeof value === "string") return value;
+  if (client.expires_at_error) return "Срок не читается";
+  if (client.expires_at === undefined) return client.expiry_display ?? "Срок неизвестен";
+  if (client.expires_at === null) return "Без срока";
+  if (!Number.isSafeInteger(client.expires_at)) return "Срок не читается";
+  const expiry = new Date(client.expires_at * 1000);
+  if (!Number.isFinite(expiry.getTime())) return "Срок не читается";
+  const formatted = expiry.toLocaleString("ru-RU");
+  return expiry.getTime() <= Date.now() ? `Истёк: ${formatted}` : formatted;
+}
+
+function clientStatus(client: ClientStatus): string {
+  switch (client.status_code) {
+    case "active": return "Активен";
+    case "recent": return "Недавно";
+    case "inactive": return "Неактивен";
+    case "no_handshake": return "Нет недавнего handshake";
+    case "key_error": return "Ошибка ключа";
+    case "no_data": return "Нет данных";
+    default: return client.status || "Нет данных";
   }
-  return "Без срока";
+}
+
+function supportsVersion(versions: ServerVersions | null, major: number, minor: number, patch = 0): boolean {
+  if (!versions) return false;
+  const [installedMajor, installedMinor, installedPatch] = versions.script_version.split(".").map(Number);
+  if (installedMajor !== major) return installedMajor > major;
+  if (installedMinor !== minor) return installedMinor > minor;
+  return installedPatch >= patch;
 }
 
 function formatOutput(result: Result): string {
@@ -82,7 +103,7 @@ function App() {
   const [showAdd, setShowAdd] = useState(false);
   const [newNames, setNewNames] = useState("");
   const [expires, setExpires] = useState("");
-  const [psk, setPsk] = useState(false);
+  const [psk, setPsk] = useState<boolean | null>(null);
   const [editClient, setEditClient] = useState<string | null>(null);
   const [editParameter, setEditParameter] = useState("DNS");
   const [editValue, setEditValue] = useState("");
@@ -106,9 +127,12 @@ function App() {
     } catch { /* повреждённые локальные настройки игнорируются */ }
   }, []);
 
-  const activeCount = useMemo(() => clients.filter(c => ["Активен", "Недавно", "active", "recent"].includes(String(c.status ?? ""))).length, [clients]);
+  const activeCount = useMemo(() => clients.filter(client => client.status_code === "active" ||
+    (!client.status_code && ["Активен", "Active", "active"].includes(client.status ?? ""))).length, [clients]);
   const connected = server?.profile === profile;
   const serverVersions = connected ? server.versions : null;
+  const hasDefaultPresharedKey = supportsVersion(serverVersions, 6, 3);
+  const usePresharedKey = psk ?? hasDefaultPresharedKey;
 
   async function run(request: Record<string, unknown>, destination?: Page): Promise<Result> {
     if (destination) setPage(destination);
@@ -127,16 +151,18 @@ function App() {
   async function refresh(destination: Page = "clients") {
     try {
       setConnectionError("");
-      const result = await run({ action: "list", verbose: true }, destination);
+      const result = await run({ action: "list", verbose: false }, destination);
       if (!result.success) throw new Error(result.stderr || "Команда завершилась с ошибкой");
       const parsed = JSON.parse(result.stdout);
       const jsonClients: Client[] = Array.isArray(parsed) ? parsed : parsed.clients ?? [];
-      const textResult = await run({ action: "list-text", verbose: true });
       const expiryByName = new Map<string, string>();
-      if (textResult.success) {
-        for (const line of textResult.stdout.split("\n")) {
-          const match = line.match(/^\s*([A-Za-z0-9_-]+)\s*\|.*\[([^\]]+)\]\s*$/);
-          if (match) expiryByName.set(match[1], match[2]);
+      if (jsonClients.some(client => client.expires_at === undefined)) {
+        const textResult = await invoke<Result>("run_manage", { profile, request: { action: "list-text" } }).catch(() => null);
+        if (textResult?.success) {
+          for (const line of textResult.stdout.split("\n")) {
+            const match = line.match(/^\s*([A-Za-z0-9_-]+)\s*\|.*?(?:\[([^\]]+)\])?\s*$/);
+            if (match) expiryByName.set(match[1], match[2] ?? "Без срока");
+          }
         }
       }
       let versions = serverVersions;
@@ -150,7 +176,7 @@ function App() {
           setBusy(false);
         }
       }
-      setClients(jsonClients.map(client => ({ ...client, expiry_display: expiryByName.get(client.name) ?? client.expiry_display })));
+      setClients(jsonClients.map(client => ({ ...client, status: clientStatus(client), expiry_display: expiryByName.get(client.name) })));
       setServer({ profile, versions }); setShowSettings(false); setSelected(new Set());
       if (profile.identityFile) saveProfile();
     } catch (error) {
@@ -165,7 +191,10 @@ function App() {
     if (target === "backups") { setPage("backups"); await loadBackups(); return }
     const result = await run({ action: target }, target);
     if (target === "stats" && result.success) {
-      try { setStats(JSON.parse(result.stdout)) } catch { setStats([]) }
+      try {
+        const rows: StatRow[] = JSON.parse(result.stdout);
+        setStats(rows.map(row => ({ ...row, status: clientStatus(row) })));
+      } catch { setStats([]) }
     }
   }
 
@@ -234,7 +263,10 @@ function App() {
     event.preventDefault();
     const names = newNames.split(/[\s,]+/).filter(Boolean);
     if (!names.length) return;
-    const result = await run({ action: "add", clientNames: names, expires: expires || null, psk }, "clients");
+    const pskOverride = serverVersions && usePresharedKey !== hasDefaultPresharedKey
+      ? (usePresharedKey ? "enabled" : "disabled")
+      : null;
+    const result = await run({ action: "add", clientNames: names, expires: expires || null, psk: pskOverride }, "clients");
     if (result.success) { setShowAdd(false); setNewNames(""); await refresh("clients") }
   }
 
@@ -288,7 +320,7 @@ function App() {
 
     <main className="content">
       <header><div><p className="eyebrow">{meta.eyebrow}</p><h1>{meta.title}</h1><p className="page-description">{meta.description}</p></div>
-        <div className="header-actions"><button className="secondary" onClick={() => refresh(page === "overview" ? "overview" : "clients")} disabled={busy}>↻ Обновить</button>{page === "clients" && <button className="primary" onClick={() => setShowAdd(true)} disabled={busy}>＋ Добавить клиента</button>}</div>
+        <div className="header-actions"><button className="secondary" onClick={() => refresh(page === "overview" ? "overview" : "clients")} disabled={busy}>↻ Обновить</button>{page === "clients" && <button className="primary" onClick={() => { setPsk(null); setShowAdd(true) }} disabled={busy}>＋ Добавить клиента</button>}</div>
       </header>
 
       {notice && <div className={`notice ${notice.kind}`}><span>{notice.kind === "busy" ? <i className="spinner" /> : notice.kind === "success" ? "✓" : "!"}</span><strong>{notice.text}</strong>{lastCommand && <small>{lastCommand}</small>}</div>}
@@ -308,7 +340,14 @@ function App() {
 
     {showSettings && <div className="modal-backdrop connection-backdrop"><form className="modal connection-modal" onSubmit={e => { e.preventDefault(); refresh("overview") }}><div className="modal-head"><div><p className="eyebrow">SSH</p><h2>Подключение к серверу</h2></div>{connected && <button type="button" className="icon-button" onClick={() => setShowSettings(false)}>×</button>}</div>{savedProfiles.length > 0 && <label>Сохранённый профиль<select value={`${profile.user}@${profile.host}:${profile.port}`} onChange={e => loadProfile(e.target.value)}><option value="">Выберите сервер</option>{savedProfiles.map(item => <option key={item.id} value={item.id}>{item.name} — {item.host}</option>)}</select></label>}{connectionError && <div className="inline-error"><strong>Не удалось подключиться</strong><pre>{connectionError}</pre></div>}<label>Название профиля<input value={profileName} onChange={e => setProfileName(e.target.value)} /></label><label>Адрес сервера<input required placeholder="vpn.example.com или 203.0.113.10" value={profile.host} onChange={e => setProfile({ ...profile, host: e.target.value })} /></label><div className="form-row"><label>Пользователь<input required value={profile.user} onChange={e => setProfile({ ...profile, user: e.target.value, useSudo: e.target.value !== "root" })} /></label><label>Порт<input type="number" min="1" max="65535" value={profile.port} onChange={e => setProfile({ ...profile, port: Number(e.target.value) })} /></label></div><div className="key-choice"><label>Путь к приватному ключу<input placeholder="/Users/name/.ssh/id_ed25519" value={profile.identityFile} onChange={e => setProfile({ ...profile, identityFile: e.target.value, privateKey: e.target.value ? "" : profile.privateKey })} /></label><span>или</span><label>Вставить приватный ключ<textarea rows={5} placeholder={'-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----'} value={profile.privateKey} onChange={e => setProfile({ ...profile, privateKey: e.target.value, identityFile: e.target.value ? "" : profile.identityFile })} /></label></div><label>Путь к скрипту<input value={profile.scriptPath} onChange={e => setProfile({ ...profile, scriptPath: e.target.value })} /></label><label className="check"><input type="checkbox" checked={profile.useSudo} onChange={e => setProfile({ ...profile, useSudo: e.target.checked })} /> Выполнять через sudo без запроса пароля</label><div className="form-actions"><button type="button" className="secondary" onClick={saveProfile}>Сохранить профиль</button><button className="primary" disabled={busy}>{busy ? "Подключение…" : "Подключиться"}</button></div></form></div>}
 
-    {showAdd && <div className="modal-backdrop"><form className="modal small" onSubmit={addClients}><div className="modal-head"><h2>Добавить клиентов</h2><button type="button" className="icon-button" onClick={() => setShowAdd(false)}>×</button></div><label>Имена<input autoFocus required placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">Разделяйте пробелом или запятой</span></label><label>Срок действия<select value={expires} onChange={e => setExpires(e.target.value)}><option value="">Без срока</option><option value="1h">1 час</option><option value="12h">12 часов</option><option value="1d">1 день</option><option value="7d">7 дней</option><option value="30d">30 дней</option><option value="4w">4 недели</option></select></label><label className="check"><input type="checkbox" checked={psk} onChange={e => setPsk(e.target.checked)} /> Создать отдельный PresharedKey</label><button className="primary full" disabled={busy}>Добавить</button></form></div>}
+    {showAdd && <div className="modal-backdrop"><form className="modal small" onSubmit={addClients}><div className="modal-head"><h2>Добавить клиентов</h2><button type="button" className="icon-button" onClick={() => setShowAdd(false)}>×</button></div><label>Имена<input autoFocus required placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">Разделяйте пробелом или запятой</span></label><label>Срок действия<select value={expires} onChange={e => setExpires(e.target.value)}><option value="">Без срока</option><option value="1h">1 час</option><option value="12h">12 часов</option><option value="1d">1 день</option><option value="7d">7 дней</option><option value="30d">30 дней</option><option value="4w">4 недели</option></select></label>
+      <label className="check">
+        <input type="checkbox" checked={usePresharedKey} disabled={busy || !serverVersions} onChange={e => setPsk(e.target.checked)} /> PresharedKey
+      </label>
+      {!serverVersions && <p className="hint">Версия скрипта не определена. Применится настройка сервера.</p>}
+      {hasDefaultPresharedKey && usePresharedKey && <p className="hint">Применится настройка сервера. Обычно PresharedKey включён.</p>}
+      <button className="primary full" disabled={busy}>Добавить</button>
+    </form></div>}
 
     {editClient && <div className="modal-backdrop"><form className="modal small" onSubmit={modifyClient}><div className="modal-head"><div><p className="eyebrow">{editClient}</p><h2>Изменить конфигурацию</h2></div><button type="button" className="icon-button" onClick={() => setEditClient(null)}>×</button></div><label>Параметр<select value={editParameter} onChange={e => setEditParameter(e.target.value)}><option>DNS</option><option>Endpoint</option><option>AllowedIPs</option><option>PersistentKeepalive</option></select></label><label>Новое значение<input autoFocus required placeholder={editParameter === "DNS" ? "1.1.1.1,1.0.0.1" : editParameter === "PersistentKeepalive" ? "25" : "Значение"} value={editValue} onChange={e => setEditValue(e.target.value)} /></label><p className="modal-note">После изменения скрипт автоматически обновит QR-код и vpn:// URI.</p><button className="primary full" disabled={busy}>Сохранить</button></form></div>}
 

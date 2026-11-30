@@ -115,11 +115,18 @@ struct ManageRequest {
     parameter: Option<String>,
     value: Option<String>,
     expires: Option<String>,
-    psk: Option<bool>,
+    psk: Option<PskMode>,
     carrier: Option<String>,
     backup_path: Option<String>,
     verbose: Option<bool>,
     apply_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PskMode {
+    Enabled,
+    Disabled,
 }
 
 #[derive(Debug, Serialize)]
@@ -326,8 +333,10 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
                     }
                     args.push(format!("--expires={expires}"));
                 }
-                if request.psk.unwrap_or(false) {
-                    args.push("--psk".into());
+                match &request.psk {
+                    Some(PskMode::Enabled) => args.push("--psk".into()),
+                    Some(PskMode::Disabled) => args.push("--no-psk".into()),
+                    None => {}
                 }
             }
             args.push(request.action.clone());
@@ -667,6 +676,23 @@ mod tests {
     fn creates_machine_readable_list_command() {
         let args = build_manage_args(&request("list")).unwrap();
         assert_eq!(args, ["--no-color", "--yes", "--json", "-v", "list"]);
+    }
+
+    #[test]
+    fn uses_psk_flags_only_when_requested() {
+        let mut input = request("add");
+        input.client_names = Some(vec!["phone".into()]);
+        assert_eq!(
+            build_manage_args(&input).unwrap(),
+            ["--no-color", "--yes", "add", "phone"]
+        );
+
+        input.psk = Some(PskMode::Enabled);
+        assert!(build_manage_args(&input).unwrap().contains(&"--psk".into()));
+        input.psk = Some(PskMode::Disabled);
+        assert!(build_manage_args(&input)
+            .unwrap()
+            .contains(&"--no-psk".into()));
     }
 
     #[test]
