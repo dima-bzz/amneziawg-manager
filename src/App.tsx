@@ -21,13 +21,23 @@ type Result = { success: boolean; exitCode: number; stdout: string; stderr: stri
 type ServerVersions = { script_version: string; common_version: string | null };
 type Page = "overview" | "clients" | "stats" | "backups" | "check" | "diagnose" | "module" | "restart";
 type Confirmation = { action: "restart" | "repair-module" | "remove" | "restore" | "delete-backup" | "regen-all"; title: string; message: string; payload?: string };
-type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "add" | "modify" | "regen-selected" | "backup" | "client-files" | "download-backup" | "save-file";
+type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "add" | "modify" | "regen-selected" | "backup" | "client-files" | "download-backup" | "copy-file" | "save-file";
 type StatRow = ClientStatus & { name: string; ip?: string; rx: number; tx: number; last_handshake?: number };
 type Backup = { name: string; path: string; size: number; modifiedAt: number };
 type RemoteFile = { name: string; mimeType: string; base64: string };
+type ClientArtifact = {
+  kind: "conf" | "qr" | "vpnuri";
+  label: string;
+  result: PromiseSettledResult<{ file: RemoteFile; text: string }>;
+};
 type SavedProfile = Omit<Profile, "privateKey"> & { id: string; name: string };
 
 const initialProfile: Profile = { host: "", port: 22, user: "root", identityFile: "", privateKey: "", useSudo: false, scriptPath: "/root/awg/manage_amneziawg.sh" };
+const clientArtifactTypes = [
+  { kind: "conf", label: "Конфигурация (.conf)" },
+  { kind: "qr", label: "QR-код" },
+  { kind: "vpnuri", label: "Ссылка vpn://" },
+] as const;
 const jsonResultActions = new Set(["add", "remove", "regen", "modify", "backup", "restore", "restart", "repair-module"]);
 const pageMeta: Record<Page, { eyebrow: string; title: string; description: string }> = {
   overview: { eyebrow: "СЕРВЕР AMNEZIAWG", title: "Управление VPN", description: "Состояние сервера и клиенты" },
@@ -154,10 +164,21 @@ function App() {
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [stats, setStats] = useState<StatRow[]>([]);
   const [backups, setBackups] = useState<Backup[]>([]);
+  const [backupError, setBackupError] = useState("");
   const [savedProfiles, setSavedProfiles] = useState<SavedProfile[]>([]);
   const [profileName, setProfileName] = useState("Мой сервер");
-  const [clientFiles, setClientFiles] = useState<{ client: string; conf?: RemoteFile; qr?: RemoteFile; vpnuri?: RemoteFile } | null>(null);
-  const [savedPath, setSavedPath] = useState<string | null>(null);
+  const [clientFiles, setClientFiles] = useState<{ client: string; artifacts: ClientArtifact[] } | null>(null);
+  const [copiedFile, setCopiedFile] = useState<{ name: string } | null>(null);
+  const [savedFile, setSavedFile] = useState<{ name: string; path: string } | null>(null);
+  const [writingFile, setWritingFile] = useState(false);
+
+  useEffect(() => {
+    if (!copiedFile) return;
+    const timeout = window.setTimeout(() => {
+      setCopiedFile(current => current === copiedFile ? null : current);
+    }, 1500);
+    return () => window.clearTimeout(timeout);
+  }, [copiedFile]);
 
   useEffect(() => {
     try {
@@ -177,6 +198,9 @@ function App() {
   const usePresharedKey = psk ?? hasDefaultPresharedKey;
   const busy = pending !== null;
   const filesBusy = pending?.action === "client-files";
+  const qrResult = clientFiles?.artifacts.find(artifact => artifact.kind === "qr")?.result;
+  const qrFile = qrResult?.status === "fulfilled" ? qrResult.value.file : null;
+  const saveProgress = writingFile ? "Сохраняем…" : "Выбираем место…";
 
   function isPending(action: PendingAction, item?: string): boolean {
     return pending?.action === action && (item === undefined || pending.item === item);
@@ -291,29 +315,36 @@ function App() {
     localStorage.setItem("amneziawg.lastProfile", id);
   }
 
-  async function loadBackups() {
+  async function loadBackups(showCount = true) {
+    setBackupError("");
     try {
       const items = await invoke<Backup[]>("list_backups", { profile }); setBackups(items);
-      setNotice({ kind: "success", text: `Найдено резервных копий: ${items.length}` });
-    } catch (error) { setOutput(String(error)); setNotice({ kind: "error", text: "Не удалось получить резервные копии" }) }
+      if (showCount) setNotice({ kind: "success", text: `Найдено резервных копий: ${items.length}` });
+    } catch (error) {
+      setBackups([]);
+      setBackupError(String(error));
+      if (showCount) setNotice({ kind: "error", text: "Не удалось получить резервные копии" });
+    }
   }
 
   function createBackup() {
     return perform("backup", async () => {
       const result = await run({ action: "backup" }, "backups");
-      if (result.success) await loadBackups();
+      if (result.success) await loadBackups(false);
     });
   }
 
   function openClientFiles(client: string) {
     return perform("client-files", async () => {
-      setSavedPath(null); setClientFiles({ client });
-      try {
-        const conf = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: "conf" });
-        const qr = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: "qr" });
-        const vpnuri = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: "vpnuri" });
-        setClientFiles({ client, conf, qr, vpnuri });
-      } catch (error) { setNotice({ kind: "error", text: `Не удалось получить файлы ${client}: ${String(error)}` }) }
+      setCopiedFile(null);
+      setSavedFile(null);
+      setClientFiles({ client, artifacts: [] });
+      const results = await Promise.allSettled(clientArtifactTypes.map(async ({ kind }) => {
+        const file = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: kind });
+        return { file, text: kind === "qr" ? "" : decodeText(file.base64) };
+      }));
+      const artifacts = clientArtifactTypes.map((file, index) => ({ ...file, result: results[index] }));
+      setClientFiles({ client, artifacts });
     });
   }
 
@@ -321,11 +352,24 @@ function App() {
     const extension = file.name.split(".").pop() ?? "bin";
     const path = await save({ defaultPath: file.name, filters: [{ name: extension.toUpperCase(), extensions: [extension] }] });
     if (!path) return;
+    setWritingFile(true);
     try {
       await writeFile(path, decodeBytes(file.base64));
-      setSavedPath(path); setNotice({ kind: "success", text: `Файл сохранён: ${file.name}` });
-      await revealItemInDir(path);
+      setSavedFile({ name: file.name, path });
+      setNotice({ kind: "success", text: `Файл сохранён: ${file.name}` });
+      await revealItemInDir(path).catch(error => {
+        setNotice({ kind: "error", text: `Файл сохранён, но не удалось показать его в Finder: ${String(error)}` });
+      });
     } catch (error) { setNotice({ kind: "error", text: `Не удалось сохранить файл: ${String(error)}` }) }
+    finally { setWritingFile(false) }
+  }
+
+  function copyClientFile(file: RemoteFile, text: string) {
+    return perform("copy-file", async () => {
+      setCopiedFile(null);
+      await navigator.clipboard.writeText(text);
+      setCopiedFile({ name: file.name });
+    }, file.name);
   }
 
   function saveClientFile(file: RemoteFile) {
@@ -334,7 +378,7 @@ function App() {
 
   function downloadBackup(item: Backup) {
     return perform("download-backup", async () => {
-      setSavedPath(null);
+      setSavedFile(null);
       try {
         const file = await invoke<RemoteFile>("read_backup", { profile, path: item.path });
         await saveRemoteFile(file);
@@ -377,10 +421,12 @@ function App() {
         if (action === "remove") {
           if (selected.size > 0) await runClientOperation({ action: "remove", clientNames: [...selected] });
         } else if (action === "restore") {
-          const result = await run({ action: "restore", backupPath: payload }, "backups"); if (result.success) await loadBackups();
+          const result = await run({ action: "restore", backupPath: payload }, "backups");
+          if (result.success || result.report?.rolled_back) await loadBackups(false);
         } else if (action === "delete-backup") {
           await invoke("delete_backup", { profile, path: payload });
-          await loadBackups(); setNotice({ kind: "success", text: `Резервная копия удалена: ${message}` });
+          setNotice({ kind: "success", text: `Резервная копия удалена: ${message}` });
+          await loadBackups(false);
         } else if (action === "regen-all") {
           await runClientOperation({ action: "regen" });
         } else await run({ action }, action === "restart" ? "restart" : "module");
@@ -470,7 +516,8 @@ function App() {
               <button className="danger" disabled={busy} onClick={() => setConfirmation({ action: "delete-backup", title: "Удалить резервную копию?", message: item.name, payload: item.path })}>Удалить</button>
             </div>
           </article>;
-        }) : <div className="empty">{isPending("backups") ? "Загружаем резервные копии…" : "Резервные копии не найдены"}</div>}</div>
+        }) : backupError ? <div className="inline-error" role="alert"><strong>Не удалось загрузить резервные копии</strong><pre>{backupError}</pre></div>
+          : <div className="empty">{isPending("backups") ? "Загружаем резервные копии…" : "Резервные копии не найдены"}</div>}</div>
       </section>
       : <section className="panel result-panel"><div className="panel-title"><div><h2>Ответ сервера</h2><p>{lastCommand || "Команда ещё не запускалась"}</p></div>{busy && <i className="spinner dark" />}</div><pre>{busy ? "Ожидаем ответ сервера…" : output}</pre></section>}
     </main>
@@ -512,19 +559,33 @@ function App() {
 
     {clientFiles && <div className="modal-backdrop"><div className="modal files-modal">
       <div className="modal-head"><div><p className="eyebrow">{clientFiles.client}</p><h2>Файлы клиента</h2></div><button type="button" className="icon-button" disabled={busy} onClick={() => setClientFiles(null)}>×</button></div>
-      {filesBusy ? <div className="files-loading" role="status"><i className="spinner dark" aria-hidden="true" />Получаем файлы с сервера…</div> : <div className="client-files-grid">
-        <div className="qr-card">
-          {clientFiles.qr && <img src={`data:image/png;base64,${clientFiles.qr.base64}`} alt={`QR ${clientFiles.client}`} />}
-          <strong>QR-код</strong>
-          {clientFiles.qr && <ActionButton className="secondary" disabled={busy} pending={isPending("save-file", clientFiles.qr.name)} during="Сохраняем…" onClick={() => saveClientFile(clientFiles.qr!)}>Сохранить PNG</ActionButton>}
-        </div>
-        <div className="file-texts">
-          {clientFiles.conf && <section><div><strong>{clientFiles.conf.name}</strong><button disabled={busy} onClick={() => navigator.clipboard.writeText(decodeText(clientFiles.conf!.base64))}>Копировать</button><ActionButton disabled={busy} pending={isPending("save-file", clientFiles.conf.name)} during="Сохраняем…" onClick={() => saveClientFile(clientFiles.conf!)}>Сохранить</ActionButton></div><pre>{decodeText(clientFiles.conf.base64)}</pre></section>}
-          {clientFiles.vpnuri && <section><div><strong>vpn:// URI</strong><button disabled={busy} onClick={() => navigator.clipboard.writeText(decodeText(clientFiles.vpnuri!.base64))}>Копировать</button><ActionButton disabled={busy} pending={isPending("save-file", clientFiles.vpnuri.name)} during="Сохраняем…" onClick={() => saveClientFile(clientFiles.vpnuri!)}>Сохранить</ActionButton></div><pre>{decodeText(clientFiles.vpnuri.base64)}</pre></section>}
-        </div>
-      </div>}
+      {filesBusy ? <div className="files-loading" role="status"><i className="spinner dark" aria-hidden="true" />Получаем файлы с сервера…</div> : <>
+        {clientFiles.artifacts.some(artifact => artifact.result.status === "fulfilled") &&
+          <div className={`client-files-grid${qrFile ? "" : " without-qr"}`}>
+            {qrFile && <div className="qr-card">
+              <img src={`data:image/png;base64,${qrFile.base64}`} alt={`QR ${clientFiles.client}`} />
+              <strong>QR-код</strong>
+              <ActionButton className="secondary" disabled={busy} pending={isPending("save-file", qrFile.name)} during={saveProgress} onClick={() => saveClientFile(qrFile)}>{savedFile?.name === qrFile.name ? "Сохранено" : "Сохранить PNG"}</ActionButton>
+            </div>}
+            <div className="file-texts">
+              {clientFiles.artifacts.map(({ kind, label, result }) => {
+                if (kind === "qr" || result.status === "rejected") return null;
+                const { file, text } = result.value;
+                return <section key={kind}><div>
+                  <strong>{kind === "conf" ? file.name : label}</strong>
+                  <ActionButton disabled={busy} pending={isPending("copy-file", file.name)} during="Копируем…" onClick={() => copyClientFile(file, text)}>{copiedFile?.name === file.name ? "Скопировано" : "Копировать"}</ActionButton>
+                  <ActionButton disabled={busy} pending={isPending("save-file", file.name)} during={saveProgress} onClick={() => saveClientFile(file)}>{savedFile?.name === file.name ? "Сохранено" : "Сохранить"}</ActionButton>
+                </div><pre>{text}</pre></section>;
+              })}
+            </div>
+          </div>
+        }
+        {clientFiles.artifacts.map(({ kind, label, result }) => result.status === "rejected" &&
+          <details key={kind} className="inline-error"><summary>{label} — не удалось получить</summary><pre>{String(result.reason)}</pre></details>
+        )}
+      </>}
       {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
-      {savedPath && <div className="saved-file"><span>✓</span><div><strong>Файл сохранён</strong><small>{savedPath}</small></div><button className="secondary" disabled={busy} onClick={() => revealItemInDir(savedPath)}>Показать в Finder</button></div>}
+      {savedFile && <div className="saved-file"><span>✓</span><div><strong>Файл сохранён</strong><small>{savedFile.path}</small></div><button className="secondary" disabled={busy} onClick={() => revealItemInDir(savedFile.path)}>Показать в Finder</button></div>}
     </div></div>}
 
     {confirmation && <div className="modal-backdrop"><div className="modal small"><div className="confirm-icon">!</div><div className="confirm-copy"><h2>{confirmation.title}</h2><p>{confirmation.message}</p></div><div className="confirm-actions"><button className="secondary" disabled={busy} onClick={() => setConfirmation(null)}>Отмена</button><ActionButton className="danger solid" disabled={busy} pending={isPending(confirmation.action)} during="Выполняем…" onClick={executeConfirmation}>Продолжить</ActionButton></div></div></div>}

@@ -18,6 +18,7 @@ use std::{
 use tauri::Manager;
 
 const DEFAULT_SCRIPT: &str = "/root/awg/manage_amneziawg.sh";
+const DEFAULT_AWG_DIR: &str = "/root/awg";
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ActiveSession {
@@ -436,14 +437,7 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
                 .backup_path
                 .as_deref()
                 .ok_or("Не выбран файл резервной копии")?;
-            if !path.starts_with("/root/awg/backups/")
-                || !path.ends_with(".tar.gz")
-                || !path
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
-            {
-                return Err("Недопустимый путь резервной копии".into());
-            }
+            backup_filename(path)?;
             args.extend(["restore".into(), path.into()]);
         }
         "diagnose" => {
@@ -552,11 +546,12 @@ fn detect_server_version(profile: SshProfile) -> Result<Option<ServerVersions>, 
     })
 }
 
-fn awg_dir(profile: &SshProfile) -> Result<String, String> {
-    let path = Path::new(script_path(profile)?);
-    path.parent()
-        .map(|parent| parent.to_string_lossy().into_owned())
-        .ok_or_else(|| "Не удалось определить директорию AmneziaWG".into())
+fn sudo_prefix(profile: &SshProfile) -> &'static str {
+    if profile.use_sudo && profile.user != "root" {
+        "sudo -n "
+    } else {
+        ""
+    }
 }
 
 #[tauri::command(async)]
@@ -573,113 +568,134 @@ fn read_client_file(
         _ => return Err("Этот тип файла не разрешён".into()),
     };
     let file_name = format!("{client}.{extension}");
-    let path = format!("{}/{}", awg_dir(&profile)?, file_name);
-    let prefix = if profile.use_sudo && profile.user != "root" {
-        "sudo -n "
-    } else {
-        ""
-    };
-    let remote = format!("{prefix}base64 -w 0 -- {}", shell_quote(&path));
-    let output = execute_ssh(&profile, &remote)?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-    }
-    Ok(RemoteFile {
-        name: file_name,
-        mime_type: mime_type.into(),
-        base64: String::from_utf8_lossy(&output.stdout).trim().to_string(),
-    })
+    let path = format!("{DEFAULT_AWG_DIR}/{file_name}");
+    read_remote_file(&profile, &path, &file_name, mime_type)
 }
 
 #[tauri::command(async)]
 fn list_backups(profile: SshProfile) -> Result<Vec<BackupInfo>, String> {
-    let directory = format!("{}/backups", awg_dir(&profile)?);
-    let prefix = if profile.use_sudo && profile.user != "root" {
-        "sudo -n "
-    } else {
-        ""
-    };
+    let directory = backup_dir();
     let remote = format!(
-        "{prefix}find {} -maxdepth 1 -type f -name 'awg_backup_*.tar.gz' -printf '%f\\t%s\\t%T@\\n' | sort -r",
+        "{}find {} -maxdepth 1 -type f -name 'awg_backup_*.tar.gz' -printf '%f\\t%s\\t%T@\\n'",
+        sudo_prefix(&profile),
         shell_quote(&directory)
     );
     let output = execute_ssh(&profile, &remote)?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        return Err(remote_error(&output));
     }
-    let mut backups = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 3 {
-            continue;
-        }
-        let name = fields[0];
-        if !name.starts_with("awg_backup_") || !name.ends_with(".tar.gz") {
-            continue;
-        }
-        backups.push(BackupInfo {
-            name: name.into(),
-            path: format!("{directory}/{name}"),
-            size: fields[1].parse().unwrap_or(0),
-            modified_at: fields[2].parse().unwrap_or(0.0),
-        });
-    }
-    Ok(backups)
+    Ok(parse_backups(
+        &directory,
+        &String::from_utf8_lossy(&output.stdout),
+    ))
 }
 
-fn validate_backup_path(profile: &SshProfile, path: &str) -> Result<String, String> {
-    let directory = format!("{}/backups/", awg_dir(profile)?);
-    if !path.starts_with(&directory)
-        || !path.ends_with(".tar.gz")
-        || !path
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
-    {
-        return Err("Недопустимый путь резервной копии".into());
-    }
-    Ok(path.to_string())
+fn parse_backups(directory: &str, stdout: &str) -> Vec<BackupInfo> {
+    let mut backups: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| {
+            let (name, metadata) = line.split_once('\t')?;
+            let (size, modified_at) = metadata.split_once('\t')?;
+            let modified_at: f64 = modified_at.parse().ok()?;
+            if !is_backup_filename(name) || !modified_at.is_finite() {
+                return None;
+            }
+            Some(BackupInfo {
+                name: name.into(),
+                path: format!("{directory}/{name}"),
+                size: size.parse().ok()?,
+                modified_at,
+            })
+        })
+        .collect();
+    backups.sort_by(|a, b| {
+        b.modified_at
+            .total_cmp(&a.modified_at)
+            .then_with(|| b.name.cmp(&a.name))
+    });
+    backups
+}
+
+fn backup_dir() -> String {
+    format!("{DEFAULT_AWG_DIR}/backups")
+}
+
+fn is_backup_filename(name: &str) -> bool {
+    name.strip_prefix("awg_backup_")
+        .and_then(|name| name.strip_suffix(".tar.gz"))
+        .is_some_and(|stem| {
+            !stem.is_empty()
+                && stem
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })
+}
+
+fn backup_filename(path: &str) -> Result<&str, String> {
+    path.strip_prefix(&format!("{}/", backup_dir()))
+        .filter(|name| is_backup_filename(name))
+        .ok_or_else(|| "Недопустимый путь резервной копии".into())
 }
 
 #[tauri::command(async)]
 fn read_backup(profile: SshProfile, path: String) -> Result<RemoteFile, String> {
-    let path = validate_backup_path(&profile, &path)?;
-    let name = Path::new(&path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("Некорректное имя резервной копии")?
-        .to_string();
-    let prefix = if profile.use_sudo && profile.user != "root" {
-        "sudo -n "
-    } else {
-        ""
-    };
+    let name = backup_filename(&path)?;
+    read_remote_file(&profile, &path, name, "application/gzip")
+}
+
+fn read_remote_file(
+    profile: &SshProfile,
+    path: &str,
+    name: &str,
+    mime_type: &str,
+) -> Result<RemoteFile, String> {
     let output = execute_ssh(
-        &profile,
-        &format!("{prefix}base64 -w 0 -- {}", shell_quote(&path)),
+        profile,
+        &format!(
+            "{}base64 -w 0 -- {}",
+            sudo_prefix(profile),
+            shell_quote(path)
+        ),
     )?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        return Err(remote_error(&output));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let base64 = stdout.trim();
+    if base64.is_empty() {
+        return Err(format!("Файл {name} пуст"));
     }
     Ok(RemoteFile {
-        name,
-        mime_type: "application/gzip".into(),
-        base64: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        name: name.into(),
+        mime_type: mime_type.into(),
+        base64: base64.into(),
     })
+}
+
+fn remote_error(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = stderr.trim();
+    if message.is_empty() {
+        format!(
+            "Команда на сервере завершилась с кодом {}",
+            output.status.code().unwrap_or(-1)
+        )
+    } else {
+        message.to_string()
+    }
 }
 
 #[tauri::command(async)]
 fn delete_backup(profile: SshProfile, path: String) -> Result<(), String> {
-    let path = validate_backup_path(&profile, &path)?;
-    let prefix = if profile.use_sudo && profile.user != "root" {
-        "sudo -n "
-    } else {
-        ""
-    };
-    let output = execute_ssh(&profile, &format!("{prefix}rm -- {}", shell_quote(&path)))?;
+    backup_filename(&path)?;
+    let output = execute_ssh(
+        &profile,
+        &format!("{}rm -- {}", sudo_prefix(&profile), shell_quote(&path)),
+    )?;
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        Err(remote_error(&output))
     }
 }
 
@@ -814,6 +830,30 @@ mod tests {
         let mut input = request("add");
         input.client_names = Some(vec!["phone;reboot".into()]);
         assert!(build_manage_args(&input).is_err());
+    }
+
+    #[test]
+    fn restores_only_archive_paths_in_the_backup_directory() {
+        let backups = parse_backups(
+            &backup_dir(),
+            concat!(
+                "awg_backup_old.tar.gz\t10\t123.5\n",
+                "awg_backup_new.tar.gz\t20\t456.0\n",
+                "awg_backup_invalid.tar.gz\tbad\t456.0\n",
+                "other.tar.gz\t30\t789.0\n",
+            ),
+        );
+        assert_eq!(backups.len(), 2);
+        assert_eq!(backups[0].name, "awg_backup_new.tar.gz");
+        let mut input = request("restore");
+        input.backup_path = Some(backups[0].path.clone());
+        assert_eq!(
+            build_manage_args(&input).unwrap().last(),
+            Some(&backups[0].path)
+        );
+        assert!(backup_filename("/srv/vpn/backups/awg_backup_new.tar.gz").is_err());
+        assert!(backup_filename("/root/awg/backups/extra/awg_backup_new.tar.gz").is_err());
+        assert!(backup_filename("/root/awg/backups/other.tar.gz").is_err());
     }
 
     #[test]
