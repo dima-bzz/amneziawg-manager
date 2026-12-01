@@ -103,9 +103,9 @@ pnpm tauri build --bundles deb,rpm,appimage
 
 Релиз собирается вручную через GitHub Actions → **Build Desktop** → **Run workflow**.
 Версия приложения берётся из поля `version` в [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json).
-Заголовок релиза — версия без `v`, например `1.0.0`; тег — `v1.0.0`. Описание
-начинается со строки `AmneziaWG Manager 1.0.0`. Установщик macOS называется
-`AmneziaWG.Manager_1.0.0_universal.dmg`. В релиз также добавляется `SHA256SUMS.txt`.
+Заголовок релиза — версия без `v`, например `1.1.0`; тег — `v1.1.0`. Описание
+начинается со строки `AmneziaWG Manager 1.1.0`. Установщик macOS называется
+`AmneziaWG.Manager_1.1.0_universal.dmg`. В релиз также добавляется `SHA256SUMS.txt`.
 
 ## Подключение
 
@@ -199,7 +199,7 @@ To build from source, use Node.js 24, pnpm 10, and stable Rust. See the
 [build workflow](.github/workflows/build.yml) for Linux system dependencies.
 Run the **Build Desktop** workflow manually to publish a release. The application
 version comes from [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json).
-The release title uses the version without `v` (for example, `1.0.0`), and the tag
-is `v1.0.0`. The release notes begin with `AmneziaWG Manager 1.0.0`.
+The release title uses the version without `v` (for example, `1.1.0`), and the tag
+is `v1.1.0`. The release notes begin with `AmneziaWG Manager 1.1.0`.
 The macOS installer is
-`AmneziaWG.Manager_1.0.0_universal.dmg`.
+`AmneziaWG.Manager_1.1.0_universal.dmg`.
