@@ -102,9 +102,8 @@ pnpm tauri build --bundles deb,rpm,appimage
 
 Релиз собирается вручную через GitHub Actions → **Build Desktop** → **Run workflow**.
 Версия приложения берётся из поля `version` в [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json).
-Например, для версии `1.0.0` и запуска №42 релиз называется
-`AmneziaWG Manager v1.0.0 (Build 42)`, тег — `v1.0.0-build.42`. Номер запуска
-не входит в имена установщиков. В релиз также добавляется `SHA256SUMS.txt`.
+Релиз называется `AmneziaWG Manager`. Версия указана в теге (например, `v1.0.0`)
+и именах установщиков. В релиз также добавляется `SHA256SUMS.txt`.
 
 ## Подключение
 
@@ -197,5 +196,6 @@ on stale client rows are disabled. The client list is reloaded after a backup re
 To build from source, use Node.js 24, pnpm 10, and stable Rust. See the
 [build workflow](.github/workflows/build.yml) for Linux system dependencies.
 Run the **Build Desktop** workflow manually to publish a release. The application
-version comes from [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json); the
-workflow run number appears in the release title and tag, not the package file names.
+version comes from [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json).
+The release is titled `AmneziaWG Manager`. The tag (for example, `v1.0.0`) and
+installer file names include the version.

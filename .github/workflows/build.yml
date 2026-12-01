@@ -157,9 +157,8 @@ jobs:
           VERSION=$(jq -er '.version' \
             src-tauri/tauri.conf.json)
 
-          TAG="v${VERSION}-build.${GITHUB_RUN_NUMBER}"
+          TAG="v${VERSION}"
 
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Generate release notes
@@ -230,7 +229,6 @@ jobs:
             echo "## Build information"
             echo
             echo "- Commit: ${GITHUB_SHA}"
-            echo "- Build: ${GITHUB_RUN_NUMBER}"
             echo "- [GitHub Actions run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
 
           } > release-notes.md
@@ -240,13 +238,12 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
           TAG: ${{ steps.version.outputs.tag }}
         shell: bash
         run: |
           gh release create "$TAG" \
             dist/* \
             --target "$GITHUB_SHA" \
-            --title "AmneziaWG Manager v${VERSION} (Build ${GITHUB_RUN_NUMBER})" \
+            --title "AmneziaWG Manager" \
             --notes-file release-notes.md \
             --latest
