@@ -211,7 +211,7 @@ function ActionButton({ pending, during, disabled, children, ...props }: ButtonH
   </button>;
 }
 
-function ServerHealthPanel({ health, versions, output }: { health: ServerHealth; versions: ServerVersions | null; output: string }) {
+function ServerHealthDetails({ health, versions }: { health: ServerHealth; versions: ServerVersions | null }) {
   const { service, port, module, firewall } = health;
   const portSource = port.source === "listen_port" ? "ListenPort" : port.source === "init" ? "awgsetup_cfg.init" : null;
   const info = [
@@ -229,13 +229,11 @@ function ServerHealthPanel({ health, versions, output }: { health: ServerHealth;
     ["Версия библиотеки", versions?.common_version ?? "—"],
   ];
   if (health.exit_ip) info.push(["Адрес выхода", health.exit_ip.address]);
-  return <section className="panel result-panel">
-    <div className="panel-title"><h2>Состояние сервера</h2></div>
+  return <>
     <dl className="health-grid">{info.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
     {port.init_mismatch && <p className="health-warning">Настройка порта в awgsetup_cfg.init отсутствует или не совпадает с ListenPort.</p>}
     {health.exit_ip?.on_interface === false && <p className="health-warning">Настроенный адрес выхода отсутствует на сетевых интерфейсах сервера.</p>}
-    <details className="health-details"><summary>Вывод проверки</summary><pre>{output}</pre></details>
-  </section>;
+  </>;
 }
 
 function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChange, onUpdateBlock }: {
@@ -1116,8 +1114,14 @@ function App() {
       : page === "network" ? <NetworkSettings status={networkStatus} busy={mutationDisabled} supportsBlockRu={supportsBlockRu}
         updatingBlock={isPending("block-ru-update")} onChange={confirmNetworkChange}
         onUpdateBlock={() => perform("block-ru-update", () => applyNetworkChange({ action: "block-ru", blockRuAction: "update" }))} />
-      : page === "check" && !busy && serverHealth ? <ServerHealthPanel health={serverHealth} versions={serverVersions} output={output} />
-       : <section className="panel result-panel"><div className="panel-title"><div><h2>Ответ сервера</h2><p>{outputPage === page && lastCommand ? lastCommand : "Команда ещё не запускалась"}</p></div>{busy && <i className="spinner dark" />}</div>{(!busy || page !== "check") && <pre>{busy ? "Ожидаем ответ сервера…" : outputPage === page ? output : "Нет данных для этой страницы"}</pre>}</section>}
+      : page === "check" ? <section className="panel result-panel">
+        <div className="panel-title"><h2>Состояние сервера</h2></div>
+        {isPending("check") ? <p className="health-grid" role="status">Проверяем сервер…</p>
+          : serverHealth ? <ServerHealthDetails health={serverHealth} versions={serverVersions} />
+          : <p className="health-grid">Нет данных о состоянии сервера.</p>}
+        {!busy && outputPage === "check" && <details className="health-details"><summary>Вывод проверки</summary><pre>{output}</pre></details>}
+      </section>
+       : <section className="panel result-panel"><div className="panel-title"><div><h2>Ответ сервера</h2><p>{outputPage === page && lastCommand ? lastCommand : "Команда ещё не запускалась"}</p></div>{busy && <i className="spinner dark" />}</div><pre>{busy ? "Ожидаем ответ сервера…" : outputPage === page ? output : "Нет данных для этой страницы"}</pre></section>}
     </main>
 
     {showSettings && <div className="modal-backdrop connection-backdrop" inert={!!confirmation}><form className="modal connection-modal" onSubmit={e => { e.preventDefault(); void connect() }}>
