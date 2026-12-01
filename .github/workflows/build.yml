@@ -169,11 +169,13 @@ jobs:
 
           TAG="v${VERSION}"
 
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Generate release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
         shell: bash
         run: |
           PREVIOUS_TAG=$(gh release list \
@@ -197,6 +199,8 @@ jobs:
           fi
 
           {
+            echo "AmneziaWG Manager ${VERSION}"
+            echo
             echo "## What's Changed"
             echo
 
@@ -239,11 +243,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
         shell: bash
         run: |
           gh release create "$TAG" \
             dist/* \
             --target "$GITHUB_SHA" \
-            --title "AmneziaWG Manager" \
+            --title "$VERSION" \
             --notes-file release-notes.md \
             --latest
