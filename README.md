@@ -102,8 +102,8 @@ pnpm tauri build --bundles deb,rpm,appimage
 
 Релиз собирается вручную через GitHub Actions → **Build Desktop** → **Run workflow**.
 Версия приложения берётся из поля `version` в [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json).
-Например, для версии `0.1.0` и запуска №42 релиз называется
-`AmneziaWG Manager v0.1.0 (Build 42)`, тег — `v0.1.0-build.42`. Номер запуска
+Например, для версии `1.0.0` и запуска №42 релиз называется
+`AmneziaWG Manager v1.0.0 (Build 42)`, тег — `v1.0.0-build.42`. Номер запуска
 не входит в имена установщиков. В релиз также добавляется `SHA256SUMS.txt`.
 
 ## Подключение
