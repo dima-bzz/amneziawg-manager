@@ -20,7 +20,8 @@
 | Платформа | Архитектура | Пакеты |
 | --- | --- | --- |
 | macOS | Intel и Apple Silicon | `.dmg` |
-| Linux | x86_64 | `.deb`, `.rpm`, `.AppImage` |
+| Linux | x64 (`x86_64`, `amd64`) | `.deb`, `.rpm`, `.AppImage` |
+| Linux | ARM64 (`aarch64`, `arm64`) | `.deb`, `.rpm`, `.AppImage` |
 
 На Linux нужен OpenSSH-клиент (`/usr/bin/ssh`). Сборки macOS подписаны ad hoc,
 без подписи Apple Developer ID и нотариализации.
@@ -94,7 +95,7 @@ pnpm tauri dev
 pnpm tauri build --bundles app
 ```
 
-Локальная сборка пакетов на Linux:
+Локальная сборка пакетов на Linux для архитектуры текущей системы:
 
 ```bash
 pnpm tauri build --bundles deb,rpm,appimage
@@ -173,7 +174,7 @@ operations to the server's existing `manage_amneziawg.sh`; no web panel, agent,
 database, Docker container, or additional open port is required.
 
 The current workflow publishes a universal macOS DMG (Intel and Apple Silicon)
-and Linux x86_64 DEB, RPM, and AppImage packages to
+and DEB, RPM, and AppImage packages for both Linux x64 and Linux ARM64 to
 [GitHub Releases](https://github.com/dima-bzz/amneziawg-manager/releases).
 Linux requires OpenSSH (`/usr/bin/ssh`). macOS builds are
 ad-hoc signed and are not notarized. Windows is not supported.

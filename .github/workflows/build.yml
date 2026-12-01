@@ -30,6 +30,11 @@ jobs:
             artifact: linux-x64
             args: --bundles deb,rpm,appimage
 
+          - name: Linux ARM64
+            platform: ubuntu-22.04-arm
+            artifact: linux-arm64
+            args: --bundles deb,rpm,appimage
+
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -130,19 +135,24 @@ jobs:
         run: |
           mkdir -p dist
 
-          find artifacts -type f \
-            \( -name "*.dmg" \
-            -o -name "*.deb" \
-            -o -name "*.rpm" \
-            -o -name "*.AppImage" \) \
-            -exec cp {} dist/ \;
+          for artifact in macos-universal linux-x64 linux-arm64; do
+            extensions=(deb rpm AppImage)
+            if [[ "$artifact" == macos-universal ]]; then
+              extensions=(dmg)
+            fi
 
-          # Verify that all expected packages exist
-          for extension in dmg deb rpm AppImage; do
-            compgen -G "dist/*.${extension}" > /dev/null || {
-              echo "Missing package: ${extension}"
-              exit 1
-            }
+            for extension in "${extensions[@]}"; do
+              package=$(find "artifacts/$artifact" -type f -name "*.$extension" -print -quit)
+              if [[ -z "$package" ]]; then
+                echo "Missing .$extension package in $artifact"
+                exit 1
+              fi
+              if [[ -e "dist/${package##*/}" ]]; then
+                echo "Duplicate release filename: ${package##*/}"
+                exit 1
+              fi
+              cp "$package" dist/
+            done
           done
 
           cd dist
@@ -205,18 +215,8 @@ jobs:
             echo "| Platform | Architecture | Package |"
             echo "|---|---|---|"
             echo "| macOS | Intel / Apple Silicon | DMG |"
-            echo "| Linux | x86_64 | DEB |"
-            echo "| Linux | x86_64 | RPM |"
-            echo "| Linux | x86_64 | AppImage |"
-
-            echo
-            echo "## Notes"
-            echo
-            echo "- macOS builds are ad-hoc signed."
-            echo "- Apple notarization is not included."
-            echo "- Linux requires OpenSSH client."
-            echo "- SHA-256 checksums are included."
-            echo "- Windows is not supported yet."
+            echo "| Linux | x64 | DEB, RPM, AppImage |"
+            echo "| Linux | ARM64 | DEB, RPM, AppImage |"
 
             if [ -n "$PREVIOUS_TAG" ]; then
               echo
