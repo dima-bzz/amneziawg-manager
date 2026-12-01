@@ -1,4 +1,4 @@
-import { type ButtonHTMLAttributes, FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type ButtonHTMLAttributes, type SubmitEvent, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
@@ -837,7 +837,7 @@ function App() {
     }, item.path);
   }
 
-  function addClients(event: FormEvent) {
+  function addClients(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const names = newNames.split(/[\s,]+/).filter(Boolean);
     if (!names.length) return;
@@ -870,7 +870,7 @@ function App() {
     });
   }
 
-  function saveExpiry(event: FormEvent) {
+  function saveExpiry(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!expiryEditor) return;
     const { client, action, duration } = expiryEditor;
@@ -996,7 +996,7 @@ function App() {
     setEditClient(client);
   }
 
-  function modifyClient(event: FormEvent) {
+  function modifyClient(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault(); if (!editClient) return;
     return perform("modify", async () => {
       const result = await runClientOperation({ action: "modify", client: editClient, parameter: editParameter, value: editValue });
