@@ -198,20 +198,7 @@ jobs:
             RANGE="HEAD"
           fi
 
-          CI_COMMIT_PATTERN='^- ci(\([^)]+\))?!?:'
-          CHANGES=$(git log "$RANGE" --no-merges --format='%H' | while IFS= read -r commit; do
-            entry=$(git show --no-patch --format='- %s (%h)' "$commit")
-            if [[ "$entry" =~ $CI_COMMIT_PATTERN ]]; then
-              continue
-            fi
-
-            trailers=$(git show --no-patch --format='%(trailers:key=Release-Notes,valueonly,unfold)' "$commit")
-            if grep -Fxq 'skip' <<< "$trailers"; then
-              continue
-            fi
-
-            printf '%s\n' "$entry"
-          done)
+          CHANGES=$(git log "$RANGE" --no-merges --format='- %s (%h)')
 
           {
             echo "## AmneziaWG Manager ${VERSION}"
@@ -222,7 +209,7 @@ jobs:
             if [ -n "$CHANGES" ]; then
               printf '%s\n' "$CHANGES"
             else
-              echo "- No changes to list."
+              echo "- No new commits. Rebuild only."
             fi
 
             echo
@@ -245,7 +232,7 @@ jobs:
 
           cat release-notes.md
 
-      - name: Publish GitHub release
+      - name: Create GitHub release draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.version.outputs.tag }}
@@ -257,4 +244,4 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "$VERSION" \
             --notes-file release-notes.md \
-            --latest
+            --draft
