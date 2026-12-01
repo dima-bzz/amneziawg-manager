@@ -1121,7 +1121,18 @@ function App() {
           : <p className="health-grid">Нет данных о состоянии сервера.</p>}
         {!busy && outputPage === "check" && <details className="health-details"><summary>Вывод проверки</summary><pre>{output}</pre></details>}
       </section>
-       : <section className="panel result-panel"><div className="panel-title"><div><h2>Ответ сервера</h2><p>{outputPage === page && lastCommand ? lastCommand : "Команда ещё не запускалась"}</p></div>{busy && <i className="spinner dark" />}</div><pre>{busy ? "Ожидаем ответ сервера…" : outputPage === page ? output : "Нет данных для этой страницы"}</pre></section>}
+      : <section className="panel result-panel">
+        <div className="panel-title">
+          <div>
+            <h2>Ответ сервера</h2>
+            {outputPage === page && lastCommand
+              ? page !== "diagnose" && <p>{lastCommand}</p>
+              : <p>Команда ещё не запускалась</p>}
+          </div>
+          {busy && <i className="spinner dark" />}
+        </div>
+        <pre>{busy ? "Ожидаем ответ сервера…" : outputPage === page ? output : "Нет данных для этой страницы"}</pre>
+      </section>}
     </main>
 
     {showSettings && <div className="modal-backdrop connection-backdrop" inert={!!confirmation}><form className="modal connection-modal" onSubmit={e => { e.preventDefault(); void connect() }}>
