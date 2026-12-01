@@ -361,7 +361,7 @@ function App() {
       const stored = Array.isArray(parsed) ? parsed.filter(isSavedProfile) : [];
       setSavedProfiles(stored);
       const preferredId = localStorage.getItem(defaultProfileStorageKey);
-      const preferred = stored.find(item => item.id === preferredId && item.identityFile);
+      const preferred = stored.find(item => item.id === preferredId && item.identityFile.trim());
       setDefaultProfileId(preferred?.id ?? null);
       const lastId = localStorage.getItem("amneziawg.lastProfile");
       const initial = preferred ?? stored.find(item => item.id === lastId) ?? stored[0];
@@ -370,7 +370,7 @@ function App() {
         const initialSelection = { ...rest, privateKey: "" };
         setDraftProfile(initialSelection);
         setProfileName(name);
-        if (preferred && isTauri()) {
+        if ((preferred || stored.length === 1) && initial.identityFile.trim() && isTauri()) {
           startupProfile.current = initialSelection;
           return;
         }
@@ -1123,7 +1123,7 @@ function App() {
         <div className="key-choice"><label>Путь к приватному ключу<input disabled={busy} placeholder="/Users/name/.ssh/id_ed25519" value={draftProfile.identityFile} onChange={e => setDraftProfile({ ...draftProfile, identityFile: e.target.value, privateKey: e.target.value ? "" : draftProfile.privateKey })} /></label><span>или</span><label>Вставить приватный ключ<textarea disabled={busy} rows={5} placeholder={'-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----'} value={draftProfile.privateKey} onChange={e => setDraftProfile({ ...draftProfile, privateKey: e.target.value, identityFile: e.target.value ? "" : draftProfile.identityFile })} /></label></div>
         <label>Путь к скрипту<input disabled={busy} value={draftProfile.scriptPath} onChange={e => setDraftProfile({ ...draftProfile, scriptPath: e.target.value })} /></label>
         <label className="check"><input type="checkbox" disabled={busy} checked={draftProfile.useSudo} onChange={e => setDraftProfile({ ...draftProfile, useSudo: e.target.checked })} /> Выполнять через sudo без запроса пароля</label>
-        {!preferredProfile && !connectionIsSaved && <p className="hint">Чтобы включить автоматическое подключение, сначала сохраните профиль с путём к SSH-ключу.</p>}
+        {!preferredProfile && !connectionIsSaved && <p className="hint">Для автоподключения сохраните профиль с путём к SSH-ключу. Если профилей несколько, отметьте нужный звездой.</p>}
       </div>
       <div className="connection-footer">
         <button type="button" className="danger" disabled={busy || !selectedSavedProfile} onClick={() => {
