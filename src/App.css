@@ -76,6 +76,10 @@ button[aria-busy="true"] { cursor: default; opacity: .9; }
 .network-form label { display: grid; gap: 6px; color: #4d5661; font-size: 11px; }
 .network-form input { width: 170px; padding: 9px 11px; border: 1px solid #dfe3e7; border-radius: 8px; color: #27313d; background: #fbfcfd; }
 .notice.warning { color: #8a561b; border-color: #f0d8b2; background: #fff5e4; }
+.recovery-notice { margin-top: 0; overflow-wrap: anywhere; }
+.recovery-actions { display: grid; flex-shrink: 0; gap: 6px; margin-left: auto; }
+.data-warning { margin: 0 20px 12px; }
+.confirmation-clients { max-height: 30vh; overflow-y: auto; overflow-wrap: anywhere; }
 .file-qr-cards { display: grid; align-content: start; gap: 13px; }
 .client-files-grid .file-texts { align-content: start; }
 .client-files-grid.without-qr { grid-template-columns: minmax(0, 1fr); min-height: 0; }

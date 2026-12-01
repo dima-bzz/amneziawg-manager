@@ -3,23 +3,29 @@ use std::{
     collections::{hash_map::DefaultHasher, HashSet},
     fs::{self, OpenOptions},
     hash::{Hash, Hasher},
-    io::Write,
+    io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr},
-    os::unix::fs::OpenOptionsExt,
+    os::{
+        fd::OwnedFd,
+        unix::{fs::OpenOptionsExt, net::UnixStream},
+    },
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex, OnceLock,
     },
     thread,
     time::Duration,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::Manager;
 
 const DEFAULT_SCRIPT: &str = "/root/awg/manage_amneziawg.sh";
 const DEFAULT_AWG_DIR: &str = "/root/awg";
+const SSH_TIMEOUT: Duration = Duration::from_secs(120);
+const SSH_TIMEOUT_ERROR: &str = "SSH_TIMEOUT: истекло время ожидания ответа сервера";
+const SSH_CONNECTION_LOST: &str = "SSH_CONNECTION_LOST";
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ActiveSession {
@@ -40,6 +46,8 @@ fn session_for(profile: &SshProfile) -> ActiveSession {
     let mut hasher = DefaultHasher::new();
     destination.hash(&mut hasher);
     profile.port.hash(&mut hasher);
+    profile.identity_file.hash(&mut hasher);
+    profile.private_key.hash(&mut hasher);
     ActiveSession {
         socket: PathBuf::from(format!(
             "/tmp/amneziawg-manager-{:016x}.sock",
@@ -669,6 +677,81 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+fn ssh_stream() -> io::Result<(UnixStream, Stdio)> {
+    let (reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    Ok((reader, Stdio::from(OwnedFd::from(writer))))
+}
+
+fn drain_ssh_stream(stream: &mut Option<UnixStream>, output: &mut Vec<u8>) -> io::Result<bool> {
+    let Some(reader) = stream else {
+        return Ok(false);
+    };
+    let mut buffer = [0; 16 * 1024];
+    match reader.read(&mut buffer) {
+        Ok(0) => *stream = None,
+        Ok(count) => output.extend_from_slice(&buffer[..count]),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            return Ok(false)
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(true)
+}
+
+fn ssh_output(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    let setup_error = |error| format!("Не удалось запустить SSH: {error}");
+    // The SSH master can retain output descriptors after the local client exits.
+    // Nonblocking readers let us close both streams at the deadline in that case.
+    let (stdout_reader, stdout_writer) = ssh_stream().map_err(setup_error)?;
+    let (stderr_reader, stderr_writer) = ssh_stream().map_err(setup_error)?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(stdout_writer)
+        .stderr(stderr_writer)
+        .spawn()
+        .map_err(setup_error)?;
+    drop(command);
+    let deadline = Instant::now() + timeout;
+    let mut stdout_reader = Some(stdout_reader);
+    let mut stderr_reader = Some(stderr_reader);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let connection_error = |error| format!("{SSH_CONNECTION_LOST}: {error}");
+    let result = loop {
+        let progress = drain_ssh_stream(&mut stdout_reader, &mut stdout).and_then(|stdout_read| {
+            drain_ssh_stream(&mut stderr_reader, &mut stderr)
+                .map(|stderr_read| stdout_read || stderr_read)
+        });
+        match child
+            .try_wait()
+            .and_then(|status| progress.map(|read| (status, read)))
+        {
+            Ok((Some(status), _)) if stdout_reader.is_none() && stderr_reader.is_none() => {
+                break Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok((_, _)) if Instant::now() >= deadline => break Err(SSH_TIMEOUT_ERROR.into()),
+            Ok((_, false)) => thread::sleep(Duration::from_millis(10)),
+            Ok((_, true)) => {}
+            Err(error) => break Err(connection_error(error)),
+        };
+    };
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
 fn execute_ssh(profile: &SshProfile, remote_command: &str) -> Result<Output, String> {
     validate_simple(&profile.host, "сервер")?;
     validate_simple(&profile.user, "пользователь")?;
@@ -702,9 +785,7 @@ fn execute_ssh(profile: &SshProfile, remote_command: &str) -> Result<Output, Str
     command.args(["-o", "IdentitiesOnly=yes", "-i", &identity_file]);
     command.arg(&session.destination);
     command.arg(remote_command);
-    let output = command
-        .output()
-        .map_err(|e| format!("Не удалось запустить SSH: {e}"))?;
+    let output = ssh_output(command, SSH_TIMEOUT)?;
     if output.status.success() && session.socket.exists() {
         if let Ok(mut active) = sessions().lock() {
             active.insert(session);
@@ -954,6 +1035,8 @@ fn delete_backup(profile: SshProfile, path: String) -> Result<(), String> {
     )?;
     if output.status.success() {
         Ok(())
+    } else if matches!(output.status.code(), None | Some(255)) {
+        Err(format!("{SSH_CONNECTION_LOST}: {}", remote_error(&output)))
     } else {
         Err(remote_error(&output))
     }
@@ -1001,6 +1084,54 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_output_keeps_both_streams_and_the_exit_status() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf out; printf err >&2; exit 7"]);
+        let output = ssh_output(command, Duration::from_secs(5)).unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"out");
+        assert_eq!(output.stderr, b"err");
+    }
+
+    #[test]
+    fn ssh_output_times_out_a_process_that_never_replies() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let result = ssh_output(command, Duration::from_millis(100));
+        assert_eq!(result.unwrap_err(), SSH_TIMEOUT_ERROR);
+    }
+
+    #[test]
+    fn ssh_output_times_out_if_a_background_process_keeps_the_streams_open() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "/bin/sleep 1 & exit 0"]);
+        let result = ssh_output(command, Duration::from_millis(100));
+        assert_eq!(result.unwrap_err(), SSH_TIMEOUT_ERROR);
+    }
+
+    #[test]
+    fn ssh_sessions_are_separate_for_different_keys() {
+        let mut profile = SshProfile {
+            host: "vpn.example.com".into(),
+            port: 22,
+            user: "root".into(),
+            identity_file: Some("/keys/first".into()),
+            private_key: None,
+            use_sudo: false,
+            script_path: None,
+        };
+        let first = session_for(&profile);
+        assert_eq!(first, session_for(&profile));
+        profile.identity_file = Some("/keys/second".into());
+        assert_ne!(first, session_for(&profile));
+        profile.identity_file = None;
+        profile.private_key = Some("first pasted key".into());
+        let pasted = session_for(&profile);
+        profile.private_key = Some("second pasted key".into());
+        assert_ne!(pasted, session_for(&profile));
+    }
 
     fn request(action: &str) -> ManageRequest {
         ManageRequest {

@@ -44,11 +44,17 @@ type ServerHealth = {
   exit_ip: { address: string; on_interface: boolean } | null;
 };
 type Page = "overview" | "clients" | "stats" | "backups" | "check" | "diagnose" | "module" | "restart" | "network";
-type Confirmation =
-  | { action: "restart" | "repair-module" | "remove" | "restore" | "delete-backup" | "regen-all" | "delete-profile"; title: string; message: string; payload?: string }
-  | { action: "reset-routes"; title: string; message: string; clientNames?: string[] }
-  | (NetworkChange & { title: string; message: string });
-type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "add" | "modify" | "expiry-read" | "expiry" | "regen-selected" | "backup" | "client-files" | "download-backup" | "copy-file" | "save-file" | "block-ru-update" | "delete-profile";
+type ConfirmationCopy = { title: string; message: string };
+type RemoteConfirmation = ConfirmationCopy & (
+  | { action: "restart" | "repair-module" }
+  | { action: "restore" | "delete-backup"; path: string }
+  | { action: "remove" | "regen-all" | "reset-routes"; clientNames: string[] }
+  | NetworkChange
+);
+type Confirmation = (RemoteConfirmation & { profile: Profile })
+  | (ConfirmationCopy & { action: "delete-profile"; id: string });
+type Recovery = { scope: "clients" | "backups" | "restore" | "network" | "check"; message: string; checked: boolean };
+type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "recover" | "add" | "modify" | "expiry-read" | "expiry" | "regen-selected" | "backup" | "client-files" | "download-backup" | "copy-file" | "save-file" | "block-ru-update";
 type StatRow = ClientStatus & { name: string; ip?: string; rx: number; tx: number; last_handshake?: number };
 type Backup = { name: string; path: string; size: number; modifiedAt: number };
 type RemoteFile = { name: string; mimeType: string; base64: string };
@@ -70,6 +76,7 @@ const clientArtifactTypes = [
 ] as const;
 const emptyNetworkStatus: NetworkStatus = { port: null, portError: null, exitIp: null, exitIpOnInterface: null, block: null, blockError: null, output: "" };
 const networkActions = new Set(["port", "exit-ip", "block-ru"]);
+const clientChangeActions = new Set(["add", "remove", "regen", "modify", "expiry"]);
 const jsonResultActions = new Set(["add", "remove", "regen", "modify", "backup", "restore", "check", "restart", "repair-module", "expiry", ...networkActions]);
 const pageMeta: Record<Page, { eyebrow: string; title: string; description: string }> = {
   overview: { eyebrow: "СЕРВЕР AMNEZIAWG", title: "Управление VPN", description: "Состояние сервера и клиенты" },
@@ -112,6 +119,27 @@ function supportsVersion(versions: ServerVersions | null, major: number, minor: 
   if (installedMajor !== major) return installedMajor > major;
   if (installedMinor !== minor) return installedMinor > minor;
   return installedPatch >= patch;
+}
+
+function isSavedProfile(value: unknown): value is SavedProfile {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Partial<SavedProfile>;
+  return typeof item.id === "string" && typeof item.name === "string" &&
+    typeof item.host === "string" && !!item.host.trim() && typeof item.user === "string" && !!item.user.trim() &&
+    typeof item.port === "number" && Number.isInteger(item.port) && item.port >= 1 && item.port <= 65535 &&
+    typeof item.identityFile === "string" && typeof item.scriptPath === "string" && typeof item.useSudo === "boolean";
+}
+
+function serverAddress(profile: Profile): string {
+  return `${profile.host.trim().toLowerCase()}:${profile.port}`;
+}
+
+function sshErrorText(error: unknown): string {
+  return String(error).replace(/^(?:Error: )?(?:SSH_TIMEOUT|SSH_CONNECTION_LOST|MANAGE_REPORT_UNKNOWN):\s*/, "");
+}
+
+function isUncertainResult(error: unknown): boolean {
+  return /^(?:SSH_TIMEOUT|SSH_CONNECTION_LOST|MANAGE_REPORT_UNKNOWN):/.test(String(error));
 }
 
 function formatOutput(result: Result): string {
@@ -263,20 +291,26 @@ function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChang
 }
 
 function App() {
-  const [profile, setProfile] = useState(initialProfile);
+  const [draftProfile, setDraftProfile] = useState(initialProfile);
   const [clients, setClients] = useState<Client[]>([]);
+  const [clientsStale, setClientsStale] = useState(true);
+  const [statsStale, setStatsStale] = useState(true);
+  const [recoveries, setRecoveries] = useState<Record<string, Recovery>>({});
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [page, setPage] = useState<Page>("overview");
   const [pending, setPending] = useState<{ action: PendingAction; item?: string } | null>(null);
   const operationRunning = useRef(false);
+  const queuedPage = useRef<Page | null>(null);
   const startupProfile = useRef<Profile | null>(null);
   const [server, setServer] = useState<{ profile: Profile; versions: ServerVersions | null } | null>(null);
   const [output, setOutput] = useState("Выберите операцию в меню слева.");
+  const [outputPage, setOutputPage] = useState<Page | null>(null);
   const [lastCommand, setLastCommand] = useState("");
   const [notice, setNotice] = useState<{ kind: "success" | "error" | "warning"; text: string } | null>(null);
   const [operationResults, setOperationResults] = useState<ClientOperationResult[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [connectionError, setConnectionError] = useState("");
+  const [profileError, setProfileError] = useState("");
   const [showAdd, setShowAdd] = useState(false);
   const [newNames, setNewNames] = useState("");
   const [expires, setExpires] = useState("");
@@ -324,9 +358,7 @@ function App() {
   useEffect(() => {
     try {
       const parsed: unknown = JSON.parse(localStorage.getItem("amneziawg.profiles") ?? "[]");
-      const stored = (Array.isArray(parsed) ? parsed as SavedProfile[] : []).filter(item =>
-        item && typeof item.id === "string" && typeof item.name === "string" && typeof item.host === "string"
-      );
+      const stored = Array.isArray(parsed) ? parsed.filter(isSavedProfile) : [];
       setSavedProfiles(stored);
       const preferredId = localStorage.getItem(defaultProfileStorageKey);
       const preferred = stored.find(item => item.id === preferredId && item.identityFile);
@@ -336,7 +368,7 @@ function App() {
       if (initial) {
         const { id: _id, name, ...rest } = initial;
         const initialSelection = { ...rest, privateKey: "" };
-        setProfile(initialSelection);
+        setDraftProfile(initialSelection);
         setProfileName(name);
         if (preferred && isTauri()) {
           startupProfile.current = initialSelection;
@@ -348,18 +380,26 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (startupProfile.current !== profile) return;
+    if (startupProfile.current !== draftProfile) return;
     startupProfile.current = null;
     if (isTauri()) void connect();
   });
 
+  useEffect(() => {
+    if (pending || showSettings || !queuedPage.current) return;
+    const target = queuedPage.current;
+    queuedPage.current = null;
+    if (target === page) void navigate(target);
+  });
+
   const activeCount = useMemo(() => clients.filter(client => client.status_code === "active" ||
     (!client.status_code && ["Активен", "Active", "active"].includes(client.status ?? ""))).length, [clients]);
-  const connected = server?.profile === profile;
+  const profile = server?.profile ?? initialProfile;
+  const connected = server !== null;
   const connecting = pending?.action === "connect";
   const connectionStatus = connected ? "Подключён" : connecting ? "Подключение…" : "Нет связи";
   const connectionDotClass = connected ? "online" : connecting ? "connecting" : "";
-  const serverVersions = connected ? server.versions : null;
+  const serverVersions = server?.versions ?? null;
   const hasDefaultPresharedKey = supportsVersion(serverVersions, 6, 3);
   const usePresharedKey = psk ?? hasDefaultPresharedKey;
   const supportsExpiry = supportsVersion(serverVersions, 6, 4);
@@ -369,18 +409,22 @@ function App() {
   const supportsBlockRu = supportsVersion(serverVersions, 6, 3, 10);
   const canExtendExpiry = typeof expiryEditor?.current.expires_at === "number" && !expiryEditor.current.expires_at_error;
   const busy = pending !== null;
+  const recovery = connected ? recoveries[serverAddress(profile)] : undefined;
+  const mutationDisabled = busy || !connected || !!recovery;
+  const clientActionsDisabled = mutationDisabled || clientsStale;
+  const modalOpen = showSettings || showAdd || !!(confirmation || expiryEditor || editClient || clientFiles);
   const filesBusy = pending?.action === "client-files";
   const qrFiles = clientFiles?.artifacts.flatMap(({ image, label, result }) =>
     image && result.status === "fulfilled" ? [{ label, file: result.value.file }] : []
   ) ?? [];
   const saveProgress = writingFile ? "Сохраняем…" : "Выбираем место…";
-  const profileId = `${profile.user}@${profile.host}:${profile.port}`;
+  const profileId = `${draftProfile.user}@${draftProfile.host}:${draftProfile.port}`;
   const selectedSavedProfile = savedProfiles.find(item => item.id === profileId);
   const preferredProfile = savedProfiles.find(item => item.id === defaultProfileId);
   const isDefaultProfile = preferredProfile?.id === profileId;
-  const connectionIsSaved = !!selectedSavedProfile && !!profile.identityFile && !profile.privateKey &&
-    selectedSavedProfile.identityFile === profile.identityFile &&
-    selectedSavedProfile.useSudo === profile.useSudo && selectedSavedProfile.scriptPath === profile.scriptPath;
+  const connectionIsSaved = !!selectedSavedProfile && !!draftProfile.identityFile && !draftProfile.privateKey &&
+    selectedSavedProfile.identityFile === draftProfile.identityFile &&
+    selectedSavedProfile.useSudo === draftProfile.useSudo && selectedSavedProfile.scriptPath === draftProfile.scriptPath;
   function isPending(action: PendingAction, item?: string): boolean {
     return pending?.action === action && (item === undefined || pending.item === item);
   }
@@ -393,43 +437,84 @@ function App() {
     try {
       await task();
     } catch (error) {
-      setOutput(String(error));
-      setNotice({ kind: "error", text: `Не удалось выполнить операцию: ${String(error)}` });
+      setOutput(sshErrorText(error));
+      setNotice({ kind: "error", text: `Не удалось выполнить операцию: ${sshErrorText(error)}` });
     } finally {
       operationRunning.current = false;
       setPending(null);
     }
   }
 
-  async function run(request: { action: string } & Record<string, unknown>, destination?: Page): Promise<Result> {
-    if (destination) setPage(destination);
-    const json = supportsVersion(serverVersions, 5, 21) && jsonResultActions.has(request.action);
+  function recordUnknownOutcome(scope: Recovery["scope"], error: unknown, targetProfile: Profile) {
+    const message = sshErrorText(error);
+    setRecoveries(current => ({ ...current, [serverAddress(targetProfile)]: { scope, message, checked: false } }));
+    if (scope === "clients" || scope === "restore") {
+      setClientsStale(true);
+      setSelected(new Set());
+      setStatsStale(true);
+    }
+    if (scope === "backups" || scope === "restore") {
+      setBackups([]);
+      setBackupError("Список резервных копий устарел");
+    }
+    if (scope === "network" || scope === "restore") setNetworkStatus(emptyNetworkStatus);
+    if (scope === "check" || scope === "restore") setServerHealth(null);
+    setShowAdd(false);
+    setEditClient(null);
+    setExpiryEditor(null);
+  }
+
+  async function run(request: { action: string } & Record<string, unknown>, options: { profile?: Profile; json?: boolean } = {}): Promise<Result> {
+    const targetProfile = options.profile ?? profile;
+    const json = options.json ?? (supportsVersion(serverVersions, 5, 21) && jsonResultActions.has(request.action));
+    const scope = request.action === "restore" ? "restore" : request.action === "backup" ? "backups" :
+      networkActions.has(request.action) ? "network" :
+      request.action === "restart" || request.action === "repair-module" ? "check" :
+      clientChangeActions.has(request.action) && (request.action !== "expiry" || request.expiryAction) ? "clients" : null;
+    if (scope && recoveries[serverAddress(targetProfile)]) throw new Error("Сначала перечитайте состояние сервера");
+    const resultPage = request.action === "repair-module" ? "module" :
+      request.action === "check" || request.action === "diagnose" || request.action === "restart" ? request.action : null;
+    setOutputPage(resultPage);
     setOperationResults([]);
     try {
-      const received = await invoke<Result>("run_manage", { profile, request: { ...request, json } });
-      const incompleteNetworkReport = json && networkActions.has(request.action) && received.report?.ok === true && !received.report.network;
-      const result = { ...received, success: received.success && !incompleteNetworkReport && (!json || received.report?.ok === true) };
+      const received = await invoke<Result>("run_manage", { profile: targetProfile, request: { ...request, json } });
+      if (scope && (received.exitCode === 255 || received.exitCode === -1)) {
+        throw `SSH_CONNECTION_LOST: ${received.stderr.trim() || "Не получен статус команды на сервере"}`;
+      }
+      if (scope && json && (!received.report || (scope === "network" && received.report.ok && !received.report.network))) {
+        setLastCommand(received.displayCommand);
+        throw "MANAGE_REPORT_UNKNOWN: сервер не вернул полный отчёт об операции";
+      }
+      const result = { ...received, success: received.success && (!json || received.report?.ok === true) };
       setLastCommand(result.displayCommand); setOutput(formatOutput(result));
-      setNotice({ kind: result.success ? "success" : "error", text: incompleteNetworkReport ? "Сервер вернул неполный отчёт о сетевой операции" : describeOperation(result, json) });
+      setNotice({ kind: result.success ? "success" : "error", text: describeOperation(result, json) });
       setOperationResults(result.report?.results ?? []);
       return result;
     } catch (error) {
-      setOutput(String(error)); setNotice({ kind: "error", text: "Не удалось выполнить операцию" });
+      if (scope && isUncertainResult(error)) recordUnknownOutcome(scope, error, targetProfile);
+      setOutput(sshErrorText(error)); setNotice({ kind: "error", text: `Не удалось выполнить операцию: ${sshErrorText(error)}` });
       throw error;
     }
   }
 
-  async function refresh(destination: Page = "clients", quiet = false, openSettingsOnError = false) {
+  async function detectVersion(targetProfile: Profile, previous: ServerVersions | null) {
+    return await invoke<ServerVersions | null>("detect_server_version", { profile: targetProfile }).catch(() => null) ?? previous;
+  }
+
+  async function refresh({ quiet = false, connectTo }: { quiet?: boolean; connectTo?: Profile } = {}) {
+    const targetProfile = connectTo ?? profile;
     try {
-      if (!quiet) setConnectionError("");
       const request = { action: "list", verbose: false };
-      const result = quiet ? await invoke<Result>("run_manage", { profile, request }) : await run(request, destination);
+      const result = await invoke<Result>("run_manage", { profile: targetProfile, request });
       if (!result.success) throw new Error(result.stderr || "Команда завершилась с ошибкой");
       const parsed = JSON.parse(result.stdout);
-      const jsonClients: Client[] = Array.isArray(parsed) ? parsed : parsed.clients ?? [];
+      const jsonClients: Client[] = Array.isArray(parsed) ? parsed : parsed?.clients;
+      if (!Array.isArray(jsonClients) || jsonClients.some(client => typeof client?.name !== "string")) {
+        throw new Error("Сервер вернул некорректный список клиентов");
+      }
       const expiryByName = new Map<string, string>();
       if (jsonClients.some(client => client.expires_at === undefined)) {
-        const textResult = await invoke<Result>("run_manage", { profile, request: { action: "list-text" } }).catch(() => null);
+        const textResult = await invoke<Result>("run_manage", { profile: targetProfile, request: { action: "list-text" } }).catch(() => null);
         if (textResult?.success) {
           for (const line of textResult.stdout.split("\n")) {
             const match = line.match(/^\s*([A-Za-z0-9_-]+)\s*\|.*?(?:\[([^\]]+)\])?\s*$/);
@@ -437,60 +522,92 @@ function App() {
           }
         }
       }
-      let versions = serverVersions;
-      if (!quiet && (!connected || destination === "overview")) {
-        try {
-          versions = await invoke<ServerVersions | null>("detect_server_version", { profile });
-        } catch {
-          versions = null;
-        }
+      const switching = !!connectTo && targetProfile !== profile;
+      const previousVersions = switching ? null : serverVersions;
+      const versions = !quiet && (switching || !previousVersions || page === "overview")
+        ? await detectVersion(targetProfile, previousVersions) : previousVersions;
+      if (switching) {
+        setStats([]);
+        setStatsStale(true);
+        setBackups([]);
+        setBackupError("");
+        setNetworkStatus(emptyNetworkStatus);
+        setServerHealth(null);
+        setOperationResults([]);
+        setOutputPage(null);
       }
       setClients(jsonClients.map(client => ({ ...client, status: clientStatus(client), expiry_display: expiryByName.get(client.name) })));
+      setClientsStale(false);
       setSelected(new Set());
       if (!quiet) {
-        if (!connected) setNetworkStatus(emptyNetworkStatus);
-        setServer({ profile, versions }); setShowSettings(false);
-        if (profile.identityFile) saveProfile(false);
+        setServer({ profile: targetProfile, versions });
+        setLastCommand(result.displayCommand);
+        setOutput(formatOutput(result));
+        setNotice({ kind: "success", text: `Загружено клиентов: ${jsonClients.length}` });
       }
+      return true;
     } catch (error) {
-      const message = explainConnectionError(String(error).replace(/^Error:\s*/, ""));
-      if (quiet) {
-        setNotice(previous => ({ kind: "error", text: `${previous?.text ?? ""}\nНе удалось обновить список клиентов: ${message}`.trim() }));
+      const message = explainConnectionError(sshErrorText(error).replace(/^Error:\s*/, ""));
+      if (!connectTo || targetProfile === profile) {
+        setClientsStale(true);
         setSelected(new Set());
-      } else {
-        setServer(null); setConnectionError(message); setOutput(`Ошибка подключения или чтения списка:\n${message}`);
-        setNotice({ kind: "error", text: `Не удалось загрузить список клиентов: ${message}` });
-        if (openSettingsOnError) setShowSettings(true);
       }
+      if (connectTo) { setConnectionError(message); setShowSettings(true); }
+      setNotice(previous => ({ kind: "error", text: `${quiet && previous ? `${previous.text}\n` : ""}Не удалось загрузить список клиентов: ${message}` }));
+      return false;
     }
   }
 
   function connect() {
-    return perform("connect", () => refresh("overview", false, true));
+    return perform("connect", async () => {
+      setConnectionError("");
+      setPage("overview");
+      if (!await refresh({ connectTo: draftProfile })) return;
+      setShowSettings(false);
+      if (draftProfile.identityFile) saveProfile(false);
+    });
+  }
+
+  async function checkServer() {
+    const versions = serverVersions ?? await detectVersion(profile, null);
+    const json = versions === null || supportsVersion(versions, 5, 21);
+    setServerHealth(null);
+    let result = await run({ action: "check" }, { json });
+    if (versions === null && !result.report && result.exitCode !== 255) {
+      result = await run({ action: "check" }, { json: false });
+    }
+    setServerHealth(result.health);
+    setServer({ profile, versions: result.health?.versions ?? versions });
+    return result.success || result.health !== null;
   }
 
   function navigate(target: Page) {
-    if (target === "overview") { setPage(target); return }
+    setPage(target);
+    if (operationRunning.current) {
+      queuedPage.current = target === "overview" ? null : target;
+      return;
+    }
+    queuedPage.current = null;
+    if (target === "overview" || !connected) return;
     return perform(target, async () => {
-      if (target === "clients") { await refresh("clients"); return }
-      if (target === "backups") { setPage("backups"); await loadBackups(); return }
+      if (target === "clients") { await refresh(); return }
+      if (target === "backups") { await loadBackups(); return }
       if (target === "network") {
-        setPage("network");
         await Promise.all([readNetworkHealth(), supportsBlockRu ? readBlockRu() : Promise.resolve()]);
         return;
       }
-      if (target === "check") setServerHealth(null);
-      const result = await run({ action: target }, target);
-      if (target === "check") {
-        setServerHealth(result.health);
-        if (connected && result.health?.versions) setServer({ profile, versions: result.health.versions });
+      if (target === "check") { await checkServer(); return }
+      if (target === "stats") {
+        setStatsStale(true);
+        const result = await run({ action: "stats" });
+        if (!result.success) return;
+        const rows: StatRow[] = JSON.parse(result.stdout);
+        if (!Array.isArray(rows) || rows.some(row => typeof row?.name !== "string")) throw new Error("Сервер вернул некорректную статистику");
+        setStats(rows.map(row => ({ ...row, status: clientStatus(row) })));
+        setStatsStale(false);
+        return;
       }
-      if (target === "stats" && result.success) {
-        try {
-          const rows: StatRow[] = JSON.parse(result.stdout);
-          setStats(rows.map(row => ({ ...row, status: clientStatus(row) })));
-        } catch { setStats([]) }
-      }
+      await run({ action: target });
     });
   }
 
@@ -503,8 +620,10 @@ function App() {
         ...current, port: port.number, portError: null,
         exitIp: exitIp?.address ?? (result.success ? "" : null), exitIpOnInterface: exitIp?.on_interface ?? null,
       }));
+      return true;
     } catch (error) {
-      setNetworkStatus(current => ({ ...current, exitIp: null, exitIpOnInterface: null, portError: `Не удалось проверить настройки VPN: ${String(error)}` }));
+      setNetworkStatus(current => ({ ...current, port: null, exitIp: null, exitIpOnInterface: null, portError: `Не удалось проверить настройки VPN: ${sshErrorText(error)}` }));
+      return false;
     }
   }
 
@@ -516,25 +635,32 @@ function App() {
         throw new Error(result.report?.error || `Проверка запрета: код ${result.exitCode}`);
       }
       setNetworkStatus(current => ({ ...current, block, blockError: null }));
+      return true;
     } catch (error) {
-      setNetworkStatus(current => ({ ...current, block: null, blockError: `Не удалось проверить запрет: ${String(error)}` }));
+      setNetworkStatus(current => ({ ...current, block: null, blockError: `Не удалось проверить запрет: ${sshErrorText(error)}` }));
+      return false;
     }
+  }
+
+  function confirmRemote(change: RemoteConfirmation) {
+    if (mutationDisabled) return;
+    setConfirmation({ ...change, profile });
   }
 
   function confirmNetworkChange(change: NetworkChange) {
     if (change.action === "port") {
-      setConfirmation({ ...change, title: `Установить UDP-порт ${change.listenPort}?`, message: "При смене порта VPN перезапустится, конфиги всех клиентов будут перевыпущены. Обновите внешний фаервол или проброс порта, если они используются." });
+      confirmRemote({ ...change, title: `Установить UDP-порт ${change.listenPort}?`, message: "При смене порта VPN перезапустится, конфиги всех клиентов будут перевыпущены. Обновите внешний фаервол или проброс порта, если они используются." });
     } else if (change.action === "exit-ip") {
       const title = change.exitIp === "off" ? "Выключить отдельный адрес выхода?" : `Задать адрес выхода ${change.exitIp}?`;
-      setConfirmation({ ...change, title, message: "VPN перезапустится. Конфиги клиентов менять не потребуется." });
+      confirmRemote({ ...change, title, message: "VPN перезапустится. Конфиги клиентов менять не потребуется." });
     } else {
       const enabling = change.blockRuAction === "on";
-      setConfirmation({ ...change, title: enabling ? "Запретить выход на российские IPv4-адреса?" : "Снять запрет на российские IPv4-адреса?", message: enabling ? "Клиенты VPN потеряют доступ к российским IPv4-сетям, в том числе к DNS-серверам в этих сетях." : "Правило запрета для клиентов VPN будет снято." });
+      confirmRemote({ ...change, title: enabling ? "Запретить выход на российские IPv4-адреса?" : "Снять запрет на российские IPv4-адреса?", message: enabling ? "Клиенты VPN потеряют доступ к российским IPv4-сетям, в том числе к DNS-серверам в этих сетях." : "Правило запрета для клиентов VPN будет снято." });
     }
   }
 
-  async function applyNetworkChange(change: NetworkChange | { action: "block-ru"; blockRuAction: "update" }) {
-    const result = await run(change, "network");
+  async function applyNetworkChange(change: NetworkChange | { action: "block-ru"; blockRuAction: "update" }, targetProfile = profile) {
+    const result = await run(change, { profile: targetProfile });
     const report = result.report?.network;
     setNetworkStatus(current => ({ ...current, output: formatOutput(result) }));
 
@@ -561,21 +687,26 @@ function App() {
 
   function saveProfile(showFeedback: boolean) {
     if (showFeedback) setSavingProfile(false);
-    if (!profile.host || !profile.identityFile) { setConnectionError("Для сохранения профиля укажите сервер и путь к ключу"); return }
-    const { privateKey: _privateKey, ...persistable } = profile;
-    const saved: SavedProfile = { ...persistable, id: profileId, name: profileName.trim() || profile.host };
-    const next = [...savedProfiles.filter(item => item.id !== profileId), saved];
-    try {
-      localStorage.setItem("amneziawg.lastProfile", profileId);
-      localStorage.setItem("amneziawg.profiles", JSON.stringify(next));
-    } catch {
-      const message = "Не удалось сохранить профиль";
-      if (showFeedback) setConnectionError(message);
-      else setNotice({ kind: "warning", text: message });
+    setProfileError("");
+    const { privateKey: _privateKey, ...persistable } = draftProfile;
+    const saved: SavedProfile = { ...persistable, id: profileId, name: profileName.trim() || draftProfile.host };
+    if (!isSavedProfile(saved) || !saved.identityFile.trim()) {
+      const message = "Для сохранения профиля укажите сервер, пользователя, SSH-порт и путь к ключу";
+      if (showFeedback) setProfileError(message);
+      else setNotice({ kind: "warning", text: `Подключение установлено. ${message}.` });
       return;
     }
-    setSavedProfiles(next);
-    setConnectionError("");
+    const next = [...savedProfiles.filter(item => item.id !== profileId), saved];
+    try {
+      localStorage.setItem("amneziawg.profiles", JSON.stringify(next));
+      setSavedProfiles(next);
+      localStorage.setItem("amneziawg.lastProfile", profileId);
+    } catch {
+      const message = "Не удалось сохранить профиль";
+      if (showFeedback) setProfileError(message);
+      else setNotice({ kind: "warning", text: `Подключение установлено. ${message}.` });
+      return;
+    }
     if (showFeedback) setSavingProfile(true);
   }
 
@@ -599,39 +730,38 @@ function App() {
     }
   }
 
-  function doDeleteProfile() {
-    if (!selectedSavedProfile) return;
+  function doDeleteProfile(id: string) {
+    setProfileError("");
     try {
-      const next = savedProfiles.filter(item => item.id !== selectedSavedProfile.id);
-      setSavedProfiles(next);
+      const next = savedProfiles.filter(item => item.id !== id);
       localStorage.setItem("amneziawg.profiles", JSON.stringify(next));
-      if (defaultProfileId === selectedSavedProfile.id) {
-        localStorage.removeItem(defaultProfileStorageKey);
-        setDefaultProfileId(null);
-      }
-      if (localStorage.getItem("amneziawg.lastProfile") === selectedSavedProfile.id) {
-        localStorage.setItem("amneziawg.lastProfile", next[0]?.id ?? "");
-      }
+      setSavedProfiles(next);
       const initial = next[0];
       if (initial) {
         const { id: _id, name, ...rest } = initial;
-        setProfile({ ...rest, privateKey: "" });
+        setDraftProfile({ ...rest, privateKey: "" });
         setProfileName(name);
       } else {
-        setProfile({ ...initialProfile, privateKey: "" });
+        setDraftProfile(initialProfile);
         setProfileName("");
       }
       setConnectionError("");
+      if (defaultProfileId === id) {
+        setDefaultProfileId(null);
+        localStorage.removeItem(defaultProfileStorageKey);
+      }
+      if (localStorage.getItem("amneziawg.lastProfile") === id) {
+        localStorage.setItem("amneziawg.lastProfile", initial?.id ?? "");
+      }
     } catch {
-      setConnectionError("Не удалось удалить профиль");
+      setProfileError("Не удалось обновить сохранённые настройки профиля");
     }
   }
 
   function loadProfile(id: string) {
     const saved = savedProfiles.find(item => item.id === id); if (!saved) return;
-    const { name, ...withId } = saved; const rest = { ...withId } as Partial<SavedProfile>; delete rest.id;
-    setProfile({ ...(rest as Omit<Profile, "privateKey">), privateKey: "" }); setProfileName(name); setConnectionError("");
-    localStorage.setItem("amneziawg.lastProfile", id);
+    const { id: _id, name, ...rest } = saved;
+    setDraftProfile({ ...rest, privateKey: "" }); setProfileName(name); setConnectionError(""); setProfileError("");
   }
 
   async function loadBackups(showCount = true) {
@@ -639,16 +769,18 @@ function App() {
     try {
       const items = await invoke<Backup[]>("list_backups", { profile }); setBackups(items);
       if (showCount) setNotice({ kind: "success", text: `Найдено резервных копий: ${items.length}` });
+      return true;
     } catch (error) {
       setBackups([]);
-      setBackupError(String(error));
+      setBackupError(sshErrorText(error));
       if (showCount) setNotice({ kind: "error", text: "Не удалось получить резервные копии" });
+      return false;
     }
   }
 
   function createBackup() {
     return perform("backup", async () => {
-      const result = await run({ action: "backup" }, "backups");
+      const result = await run({ action: "backup" });
       if (result.success) await loadBackups(false);
     });
   }
@@ -663,7 +795,7 @@ function App() {
         return { file, text: image ? "" : decodeText(file.base64) };
       }));
       const artifacts = clientArtifactTypes.map((file, index) => ({ ...file, result: results[index] }));
-      setClientFiles({ client, artifacts });
+      setClientFiles(current => current?.client === client ? { client, artifacts } : current);
     });
   }
 
@@ -730,8 +862,11 @@ function App() {
     return perform("expiry-read", async () => {
       const editor: ExpiryEditor = { client: client.name, current: client, action: "set", duration: "" };
       setExpiryEditor(editor);
-      const result = await run({ action: "expiry", client: client.name }, "clients");
-      if (result.success && result.report) setExpiryEditor({ ...editor, current: result.report });
+      const result = await run({ action: "expiry", client: client.name });
+      if (result.success && result.report) {
+        const current = result.report;
+        setExpiryEditor(open => open === editor ? { ...editor, current } : open);
+      }
     });
   }
 
@@ -746,51 +881,104 @@ function App() {
   }
 
   function confirmRouteReset() {
-    const clientNames = selected.size ? [...selected] : undefined;
-    setConfirmation({
+    const clientNames = selected.size ? [...selected] : clients.map(client => client.name);
+    confirmRemote({
       action: "reset-routes", title: "Сбросить маршруты?", clientNames,
-      message: `Индивидуальные AllowedIPs будут заменены глобальными маршрутами сервера. Клиенты: ${clientNames?.join(", ") ?? "все"}. Обновлённые конфиги потребуется импортировать заново.`,
+      message: "Индивидуальные AllowedIPs будут заменены глобальными маршрутами сервера. Обновлённые конфиги потребуется импортировать заново.",
     });
   }
 
-  async function runClientOperation(request: { action: string } & Record<string, unknown>): Promise<Result | null> {
+  async function runClientOperation(request: { action: string } & Record<string, unknown>, targetProfile = profile): Promise<Result | null> {
     try {
-      return await run(request, "clients");
-    } catch {
+      const result = await run(request, { profile: targetProfile });
+      setStatsStale(true);
+      await refresh({ quiet: true });
+      return result;
+    } catch (error) {
+      if (!isUncertainResult(error)) await refresh({ quiet: true });
       return null;
-    } finally {
-      await refresh("clients", true);
     }
   }
 
+  function recoverServerState() {
+    if (!recovery) return;
+    return perform("recover", async () => {
+      const address = serverAddress(profile);
+      setRecoveries(current => ({ ...current, [address]: { ...recovery, checked: false } }));
+      let verified: boolean;
+      if (recovery.scope === "network") {
+        const checks = await Promise.all([readNetworkHealth(), supportsBlockRu ? readBlockRu() : Promise.resolve(true)]);
+        verified = checks.every(Boolean);
+      } else if (recovery.scope === "check") {
+        verified = await checkServer();
+      } else if (recovery.scope === "restore") {
+        const checks = await Promise.all([refresh({ quiet: true }), loadBackups(false)]);
+        verified = checks.every(Boolean);
+      } else {
+        verified = recovery.scope === "clients" ? await refresh({ quiet: true }) : await loadBackups(false);
+      }
+      if (!verified) {
+        setNotice({ kind: "error", text: "Не удалось перечитать состояние сервера. Изменения пока недоступны." });
+        return;
+      }
+      setRecoveries(current => ({ ...current, [address]: { ...recovery, checked: true } }));
+    });
+  }
+
+  function acknowledgeRecovery() {
+    if (!recovery?.checked || busy) return;
+    setRecoveries(current => {
+      const next = { ...current };
+      delete next[serverAddress(profile)];
+      return next;
+    });
+    setNotice({ kind: "warning", text: "Изменения снова доступны. Ни одна команда не была запущена повторно." });
+  }
+
   function executeConfirmation() {
-    if (!confirmation) return;
-    return perform(confirmation.action, async () => {
-      try {
-        if (confirmation.action === "reset-routes") {
-          await runClientOperation({ action: "regen", clientNames: confirmation.clientNames, resetRoutes: true });
-          return;
+    if (!confirmation || busy) return;
+    const confirmed = confirmation;
+    setConfirmation(null);
+    if (confirmed.action === "delete-profile") {
+      doDeleteProfile(confirmed.id);
+      return;
+    }
+    const { action, profile: targetProfile } = confirmed;
+    if (mutationDisabled || targetProfile !== profile || ("clientNames" in confirmed && clientActionsDisabled)) {
+      setNotice({ kind: "error", text: "Подтверждение устарело. Откройте его заново." });
+      return;
+    }
+    return perform(action, async () => {
+      if ("clientNames" in confirmed) {
+        if (confirmed.clientNames.length) await runClientOperation({
+          action: action === "remove" ? "remove" : "regen",
+          clientNames: confirmed.clientNames,
+          resetRoutes: action === "reset-routes",
+        }, targetProfile);
+      } else if (confirmed.action === "port" || confirmed.action === "exit-ip" || confirmed.action === "block-ru") {
+        const { title: _title, message: _message, profile: _profile, ...change } = confirmed;
+        await applyNetworkChange(change, targetProfile);
+      } else if (confirmed.action === "restore") {
+        setClientsStale(true);
+        setSelected(new Set());
+        setStatsStale(true);
+        setNetworkStatus(emptyNetworkStatus);
+        setServerHealth(null);
+        await run({ action, backupPath: confirmed.path }, { profile: targetProfile });
+        await Promise.all([refresh({ quiet: true }), loadBackups(false)]);
+      } else if (confirmed.action === "delete-backup") {
+        try {
+          await invoke("delete_backup", { profile: targetProfile, path: confirmed.path });
+        } catch (error) {
+          if (isUncertainResult(error)) recordUnknownOutcome("backups", error, targetProfile);
+          throw error;
         }
-        if (confirmation.action === "port" || confirmation.action === "exit-ip" || confirmation.action === "block-ru") {
-          await applyNetworkChange(confirmation);
-          return;
-        }
-        const { action, message, payload } = confirmation;
-        if (action === "remove") {
-          if (selected.size > 0) await runClientOperation({ action: "remove", clientNames: [...selected] });
-        } else if (action === "restore") {
-          const result = await run({ action: "restore", backupPath: payload }, "backups");
-          if (result.success || result.report?.rolled_back) await loadBackups(false);
-        } else if (action === "delete-backup") {
-          await invoke("delete_backup", { profile, path: payload });
-          setNotice({ kind: "success", text: `Резервная копия удалена: ${message}` });
-          await loadBackups(false);
-        } else if (action === "delete-profile") {
-          doDeleteProfile();
-        } else if (action === "regen-all") {
-          await runClientOperation({ action: "regen" });
-        } else await run({ action }, action === "restart" ? "restart" : "module");
-      } finally { setConfirmation(null) }
+        setNotice({ kind: "success", text: `Резервная копия удалена: ${confirmed.message}` });
+        await loadBackups(false);
+      } else {
+        setPage(action === "restart" ? "restart" : "module");
+        await run({ action }, { profile: targetProfile });
+      }
     });
   }
 
@@ -799,6 +987,13 @@ function App() {
     return perform("regen-selected", async () => {
       await runClientOperation({ action: "regen", clientNames: [...selected] });
     });
+  }
+
+  function openClientEditor(client: string) {
+    setNotice(null);
+    setEditParameter("DNS");
+    setEditValue("");
+    setEditClient(client);
   }
 
   function modifyClient(event: FormEvent) {
@@ -814,29 +1009,38 @@ function App() {
   const displayedNotice = pending ? { kind: "busy", text: "Операция выполняется…" } : notice;
 
   return <div className="app-shell">
-    <aside className="sidebar">
+    <aside className="sidebar" inert={modalOpen}>
       <div className="brand"><span className="brand-mark">A</span><div><strong>AmneziaWG</strong><small>Manager</small></div></div>
       <nav>
-        {(["overview", "clients", "stats", "backups", "check", "diagnose"] as Page[]).map((item, index) => <button key={item} className={`nav-item ${page === item ? "active" : ""}`} onClick={() => navigate(item)} disabled={busy} aria-busy={isPending(item) || undefined}><span>{isPending(item) ? <i className="button-spinner" aria-hidden="true" /> : ["◫", "♙", "⌁", "↻", "✓", "◇"][index]}</span>{pageMeta[item].title}</button>)}
-        {supportsNetwork && <button className={`nav-item ${page === "network" ? "active" : ""}`} onClick={() => navigate("network")} disabled={busy} aria-busy={isPending("network") || undefined}><span>{isPending("network") ? <i className="button-spinner" aria-hidden="true" /> : "⇄"}</span>Настройки сети</button>}
+        {(["overview", "clients", "stats", "backups", "check", "diagnose"] as Page[]).map((item, index) => <button key={item} className={`nav-item ${page === item ? "active" : ""}`} onClick={() => navigate(item)} aria-busy={isPending(item) || undefined}><span>{isPending(item) ? <i className="button-spinner" aria-hidden="true" /> : ["◫", "♙", "⌁", "↻", "✓", "◇"][index]}</span>{pageMeta[item].title}</button>)}
+        {supportsNetwork && <button className={`nav-item ${page === "network" ? "active" : ""}`} onClick={() => navigate("network")} aria-busy={isPending("network") || undefined}><span>{isPending("network") ? <i className="button-spinner" aria-hidden="true" /> : "⇄"}</span>Настройки сети</button>}
         <div className="nav-separator" />
-        <button className={`nav-item ${page === "module" ? "active" : ""}`} onClick={() => setConfirmation({ action: "repair-module", title: "Восстановить модуль?", message: "Будут проверены заголовки ядра, DKMS и сервис AmneziaWG." })} disabled={busy}><span>⚒</span>Восстановить модуль</button>
-        <button className={`nav-item ${page === "restart" ? "active" : ""}`} onClick={() => setConfirmation({ action: "restart", title: "Перезапустить сервис?", message: "Текущие VPN-соединения кратковременно прервутся." })} disabled={busy}><span>↯</span>Перезапустить сервис</button>
+        <button className={`nav-item ${page === "module" ? "active" : ""}`} onClick={() => confirmRemote({ action: "repair-module", title: "Восстановить модуль?", message: "Будут проверены заголовки ядра, DKMS и сервис AmneziaWG." })} disabled={mutationDisabled}><span>⚒</span>Восстановить модуль</button>
+        <button className={`nav-item ${page === "restart" ? "active" : ""}`} onClick={() => confirmRemote({ action: "restart", title: "Перезапустить сервис?", message: "Текущие VPN-соединения кратковременно прервутся." })} disabled={mutationDisabled}><span>↯</span>Перезапустить сервис</button>
       </nav>
       <div className="sidebar-bottom"><button className="nav-item" disabled={busy} onClick={() => setShowSettings(true)}><span>⚙</span> Подключение</button><div className={`connection ${connectionDotClass}`}><i />{connecting ? "Подключение…" : connected ? profile.host : "Не подключено"}</div></div>
     </aside>
 
-    <main className="content">
+    <main className="content" inert={modalOpen}>
       <header><div><p className="eyebrow">{meta.eyebrow}</p><h1>{meta.title}</h1><p className="page-description">{meta.description}</p></div>
         <div className="header-actions">
-          {(page === "overview" || page === "clients") && <ActionButton className="secondary" onClick={() => perform("refresh", () => refresh(page))} disabled={busy} pending={isPending("refresh")} during="Обновляем…">↻ Обновить</ActionButton>}
-          {(page === "check" || page === "diagnose") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy} pending={isPending(page)} during="Проверяем…">↻ Обновить</ActionButton>}
-          {(page === "network" || page === "stats" || page === "backups") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy} pending={isPending(page)} during="Обновляем…">↻ Обновить</ActionButton>}
-          {page === "clients" && <button className="primary" onClick={() => { setPsk(null); setNotice(null); setShowAdd(true) }} disabled={busy}>＋ Добавить клиента</button>}
+          {(page === "overview" || page === "clients") && <ActionButton className="secondary" onClick={() => perform("refresh", async () => { await refresh(); })} disabled={busy || !connected} pending={isPending("refresh")} during="Обновляем…">↻ Обновить</ActionButton>}
+          {(page === "check" || page === "diagnose") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy || !connected} pending={isPending(page)} during="Проверяем…">↻ Обновить</ActionButton>}
+          {(page === "network" || page === "stats" || page === "backups") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy || !connected} pending={isPending(page)} during="Обновляем…">↻ Обновить</ActionButton>}
+          {page === "clients" && <button className="primary" onClick={() => { setPsk(null); setNotice(null); setShowAdd(true) }} disabled={mutationDisabled}>＋ Добавить клиента</button>}
         </div>
       </header>
 
       {displayedNotice && <div className={`notice ${displayedNotice.kind}`} role="status"><span>{busy ? <i className="spinner" aria-hidden="true" /> : displayedNotice.kind === "success" ? "✓" : "!"}</span><strong>{displayedNotice.text}</strong>{!busy && lastCommand && <small>{lastCommand}</small>}</div>}
+      {recovery && <div className="notice warning recovery-notice" role="alert">
+        <span>!</span><strong>Результат команды неизвестен: {recovery.message}. {recovery.checked
+          ? "Состояние перечитано. Разрешайте повтор только после того, как убедитесь, что прежняя команда завершилась."
+          : "Команда могла продолжить работу на сервере. Перечитайте состояние перед повтором."}</strong>
+        <div className="recovery-actions">
+          <ActionButton className="secondary" disabled={busy} pending={isPending("recover")} during="Перечитываем…" onClick={recoverServerState}>Перечитать состояние</ActionButton>
+          {recovery.checked && <button className="secondary" disabled={busy} onClick={acknowledgeRecovery}>Разрешить повтор</button>}
+        </div>
+      </div>}
 
       {page === "clients" && !busy && operationResults.length > 0 && <section className="panel">
         <div className="panel-title"><h2>Результат операции</h2></div>
@@ -849,36 +1053,38 @@ function App() {
       </section>}
 
       {page === "overview" ? <>
-        <section className="metrics"><article><span className={`metric-icon ${connected ? "green" : connecting ? "blue" : "red"}`}>{connected ? "✓" : connecting ? "⟳" : "✕"}</span><div><small>Состояние</small><strong>{connectionStatus}</strong></div></article><article><span className="metric-icon blue">♙</span><div><small>Всего клиентов</small><strong>{clients.length}</strong></div></article><article><span className="metric-icon violet">⌁</span><div><small>Активны сейчас</small><strong>{activeCount}</strong></div></article></section>
-        <section className="overview-grid"><button disabled={busy} onClick={() => navigate("check")}><span>✓</span><div><strong>Проверить сервер</strong><small>Сервис, порт, firewall и forwarding</small></div></button><button disabled={busy} onClick={() => navigate("stats")}><span>⌁</span><div><strong>Посмотреть статистику</strong><small>Трафик и последние подключения</small></div></button><button disabled={busy} onClick={() => navigate("backups")}><span>↻</span><div><strong>Создать резервную копию</strong><small>Конфиги, ключи и сроки клиентов</small></div></button></section>
+        <section className="metrics"><article><span className={`metric-icon ${connected ? "green" : connecting ? "blue" : "red"}`}>{connected ? "✓" : connecting ? "⟳" : "✕"}</span><div><small>Состояние</small><strong>{connectionStatus}</strong></div></article><article><span className="metric-icon blue">♙</span><div><small>Всего клиентов</small><strong>{clientsStale ? "—" : clients.length}</strong></div></article><article><span className="metric-icon violet">⌁</span><div><small>Активны сейчас</small><strong>{clientsStale ? "—" : activeCount}</strong></div></article></section>
+        <section className="overview-grid"><button onClick={() => navigate("check")}><span>✓</span><div><strong>Проверить сервер</strong><small>Сервис, порт, firewall и forwarding</small></div></button><button onClick={() => navigate("stats")}><span>⌁</span><div><strong>Посмотреть статистику</strong><small>Трафик и последние подключения</small></div></button><button onClick={() => navigate("backups")}><span>↻</span><div><strong>Резервные копии</strong><small>Конфиги, ключи и сроки клиентов</small></div></button></section>
         <section className="panel server-card"><div className="panel-title"><div><h2>Текущее подключение</h2><p>Параметры активного SSH-сеанса</p></div></div><dl><div><dt>Сервер</dt><dd>{connecting ? "Подключение…" : connected ? profile.host : "Не подключено"}</dd></div><div><dt>Пользователь</dt><dd>{profile.user}</dd></div><div><dt>Скрипт</dt><dd className="mono">{profile.scriptPath}</dd></div><div><dt>Версия скрипта</dt><dd>{serverVersions?.script_version ?? (connected ? "Не определена" : "—")}</dd></div>{serverVersions?.common_version && <div><dt>Версия библиотеки</dt><dd>{serverVersions.common_version}</dd></div>}</dl></section>
       </> : page === "clients" ? <>
         <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions">
-          <button className="secondary" disabled={busy} onClick={() => setConfirmation({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", message: "Будут обновлены .conf, QR-коды и vpn:// URI всех существующих клиентов. После изменения серверных настроек новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>
-          {supportsRouteReset && <button className="secondary" disabled={busy} onClick={confirmRouteReset}>Сбросить маршруты</button>}
+          <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={() => confirmRemote({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", clientNames: clients.map(client => client.name), message: "Будут обновлены .conf, QR-коды и vpn:// URI клиентов из текущего списка. Новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>
+          {supportsRouteReset && <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={confirmRouteReset}>Сбросить маршруты</button>}
           {selected.size > 0 && <>
-            <ActionButton className="secondary" disabled={busy} pending={isPending("regen-selected")} during="Перевыпускаем…" onClick={regenerateSelected}>Только выбранные</ActionButton>
-            <button className="danger" disabled={busy} onClick={() => setConfirmation({ action: "remove", title: "Удалить клиентов?", message: [...selected].join(", ") })}>Удалить ({selected.size})</button>
+            <ActionButton className="secondary" disabled={clientActionsDisabled} pending={isPending("regen-selected")} during="Перевыпускаем…" onClick={regenerateSelected}>Только выбранные</ActionButton>
+            <button className="danger" disabled={clientActionsDisabled} onClick={() => confirmRemote({ action: "remove", title: "Удалить клиентов?", message: "Доступ к VPN для выбранных клиентов будет удалён.", clientNames: [...selected] })}>Удалить ({selected.size})</button>
           </>}
         </div></div>
+          {clientsStale && connected && <div className="notice warning data-warning" role="status"><strong>Список клиентов не актуален. Обновите его, чтобы выполнять действия над клиентами.</strong></div>}
           <div className="table-wrap"><table>
             <thead><tr><th></th><th>Имя</th><th>IPv4</th><th>IPv6</th><th>Статус</th><th>Срок действия</th><th></th></tr></thead>
             <tbody>{clients.length ? clients.map(client => <tr key={client.name}>
-              <td><input type="checkbox" disabled={busy} checked={selected.has(client.name)} onChange={() => toggle(client.name)} /></td>
+              <td><input type="checkbox" disabled={clientActionsDisabled} checked={selected.has(client.name)} onChange={() => toggle(client.name)} /></td>
               <td><strong>{client.name}</strong></td><td className="mono">{String(client.ip ?? "—")}</td><td className="mono">{String(client.client_ipv6 ?? client.clientIpv6 ?? "—")}</td>
               <td><span className="status">{String(client.status ?? "Нет данных")}</span></td>
-              <td>{supportsExpiry ? <button className="row-action" disabled={busy} title="Изменить срок действия" onClick={() => openExpiry(client)}>{expiryText(client)}</button> : expiryText(client)}</td>
-              <td><div className="row-actions"><button className="row-action" disabled={busy} onClick={() => openClientFiles(client.name)}>Файлы</button><button className="row-action" disabled={busy} onClick={() => { setNotice(null); setEditClient(client.name) }}>Изменить</button></div></td>
+              <td>{supportsExpiry ? <button className="row-action" disabled={clientActionsDisabled} title="Изменить срок действия" onClick={() => openExpiry(client)}>{expiryText(client)}</button> : expiryText(client)}</td>
+              <td><div className="row-actions"><button className="row-action" disabled={busy || clientsStale} onClick={() => openClientFiles(client.name)}>Файлы</button><button className="row-action" disabled={clientActionsDisabled} onClick={() => openClientEditor(client.name)}>Изменить</button></div></td>
             </tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody>
           </table></div>
         </section>
       </> : page === "stats" ? <section className="panel stats-panel">
         <div className="panel-title"><div><h2>Трафик клиентов</h2><p>Данные команды stats --json</p></div></div>
+        {statsStale && connected && !isPending("stats") && <div className="notice warning data-warning" role="status"><strong>Актуальная статистика недоступна. Нажмите «Обновить».</strong></div>}
         <div className="table-wrap"><table><thead><tr><th>Клиент</th><th>IP</th><th>Получено</th><th>Отправлено</th><th>Последний handshake</th><th>Статус</th></tr></thead><tbody>{stats.length ? stats.map(row => <tr key={row.name}><td><strong>{row.name}</strong></td><td className="mono">{row.ip ?? "—"}</td><td>{bytes(row.rx)}</td><td>{bytes(row.tx)}</td><td>{row.last_handshake ? new Date(row.last_handshake * 1000).toLocaleString("ru-RU") : "Никогда"}</td><td><span className="status">{row.status ?? "Нет данных"}</span></td></tr>) : <tr><td className="empty" colSpan={6}>{isPending("stats") ? "Загружаем статистику…" : "Статистика отсутствует"}</td></tr>}</tbody></table></div>
       </section>
       : page === "backups" ? <section className="panel backups-panel">
         <div className="panel-title"><div><h2>Резервные копии</h2><p>Архивы из каталога сервера</p></div>
-          <ActionButton className="primary" disabled={busy} pending={isPending("backup")} during="Создаём копию…" onClick={createBackup}>Создать копию</ActionButton>
+          <ActionButton className="primary" disabled={mutationDisabled} pending={isPending("backup")} during="Создаём копию…" onClick={createBackup}>Создать копию</ActionButton>
         </div>
         <div className="backup-list">{backups.length ? backups.map(item => {
           const downloading = isPending("download-backup", item.path);
@@ -886,23 +1092,23 @@ function App() {
             <span className="backup-icon">↻</span><div><strong>{item.name}</strong><small>{bytes(item.size)} · {new Date(item.modifiedAt * 1000).toLocaleString("ru-RU")}</small>{downloading && <span className="download-progress"><i /></span>}</div>
             <div className="backup-actions">
               <ActionButton className="secondary" disabled={busy} pending={downloading} during="Скачиваем…" onClick={() => downloadBackup(item)}>Скачать</ActionButton>
-              <button className="secondary" disabled={busy} onClick={() => setConfirmation({ action: "restore", title: "Восстановить эту копию?", message: item.name, payload: item.path })}>Восстановить</button>
-              <button className="danger" disabled={busy} onClick={() => setConfirmation({ action: "delete-backup", title: "Удалить резервную копию?", message: item.name, payload: item.path })}>Удалить</button>
+              <button className="secondary" disabled={mutationDisabled} onClick={() => confirmRemote({ action: "restore", title: "Восстановить эту копию?", message: item.name, path: item.path })}>Восстановить</button>
+              <button className="danger" disabled={mutationDisabled} onClick={() => confirmRemote({ action: "delete-backup", title: "Удалить резервную копию?", message: item.name, path: item.path })}>Удалить</button>
             </div>
           </article>;
         }) : backupError ? <div className="inline-error" role="alert"><strong>Не удалось загрузить резервные копии</strong><pre>{backupError}</pre></div>
           : <div className="empty">{isPending("backups") ? "Загружаем резервные копии…" : "Резервные копии не найдены"}</div>}</div>
       </section>
-      : page === "network" ? <NetworkSettings status={networkStatus} busy={busy} supportsBlockRu={supportsBlockRu}
+      : page === "network" ? <NetworkSettings status={networkStatus} busy={mutationDisabled} supportsBlockRu={supportsBlockRu}
         updatingBlock={isPending("block-ru-update")} onChange={confirmNetworkChange}
         onUpdateBlock={() => perform("block-ru-update", () => applyNetworkChange({ action: "block-ru", blockRuAction: "update" }))} />
       : page === "check" && !busy && serverHealth ? <ServerHealthPanel health={serverHealth} versions={serverVersions} output={output} />
-      : <section className="panel result-panel"><div className="panel-title"><div><h2>Ответ сервера</h2><p>{lastCommand || "Команда ещё не запускалась"}</p></div>{busy && <i className="spinner dark" />}</div>{(!busy || page !== "check") && <pre>{busy ? "Ожидаем ответ сервера…" : output}</pre>}</section>}
+       : <section className="panel result-panel"><div className="panel-title"><div><h2>Ответ сервера</h2><p>{outputPage === page && lastCommand ? lastCommand : "Команда ещё не запускалась"}</p></div>{busy && <i className="spinner dark" />}</div>{(!busy || page !== "check") && <pre>{busy ? "Ожидаем ответ сервера…" : outputPage === page ? output : "Нет данных для этой страницы"}</pre>}</section>}
     </main>
 
-    {showSettings && <div className="modal-backdrop connection-backdrop"><form className="modal connection-modal" onSubmit={e => { e.preventDefault(); void connect() }}>
+    {showSettings && <div className="modal-backdrop connection-backdrop" inert={!!confirmation}><form className="modal connection-modal" onSubmit={e => { e.preventDefault(); void connect() }}>
       <div className="connection-body">
-        <div className="modal-head"><div><p className="eyebrow">SSH</p><h2>Подключение к серверу<button type="button" className={`default-star ${isDefaultProfile ? "filled" : ""}`} disabled={busy || (!isDefaultProfile && !connectionIsSaved)} title={isDefaultProfile ? "Снять отметку по умолчанию" : "Сделать профилем по умолчанию"} onClick={toggleDefaultProfile}>{isDefaultProfile ? "★" : "☆"}</button></h2></div>{connected && <button type="button" className="icon-button" disabled={busy} onClick={() => setShowSettings(false)}>×</button>}</div>
+        <div className="modal-head"><div><p className="eyebrow">SSH</p><h2>Подключение к серверу<button type="button" className={`default-star ${isDefaultProfile ? "filled" : ""}`} disabled={busy || (!isDefaultProfile && !connectionIsSaved)} title={isDefaultProfile ? "Снять отметку по умолчанию" : "Сделать профилем по умолчанию"} onClick={toggleDefaultProfile}>{isDefaultProfile ? "★" : "☆"}</button></h2></div>{(connected || connecting) && <button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setShowSettings(false)}>×</button>}</div>
         {savedProfiles.length > 0 && <div className="profile-picker"><label>Сохранённый профиль
           <select disabled={busy} value={selectedSavedProfile?.id ?? ""} onChange={e => loadProfile(e.target.value)}>
             <option value="">Выберите сервер</option>
@@ -910,23 +1116,26 @@ function App() {
           </select>
         </label></div>}
         {connectionError && <div className="inline-error" role="alert"><pre>{connectionError}</pre></div>}
+        {profileError && <div className="inline-error" role="alert">{profileError}</div>}
         <label>Название профиля<input disabled={busy} value={profileName} onChange={e => setProfileName(e.target.value)} /></label>
-        <label>Адрес сервера<input disabled={busy} required placeholder="vpn.example.com или 203.0.113.10" value={profile.host} onChange={e => setProfile({ ...profile, host: e.target.value })} /></label>
-        <div className="form-row"><label>Пользователь<input disabled={busy} required value={profile.user} onChange={e => setProfile({ ...profile, user: e.target.value, useSudo: e.target.value !== "root" })} /></label><label>Порт<input disabled={busy} type="number" min="1" max="65535" value={profile.port} onChange={e => setProfile({ ...profile, port: Number(e.target.value) })} /></label></div>
-        <div className="key-choice"><label>Путь к приватному ключу<input disabled={busy} placeholder="/Users/name/.ssh/id_ed25519" value={profile.identityFile} onChange={e => setProfile({ ...profile, identityFile: e.target.value, privateKey: e.target.value ? "" : profile.privateKey })} /></label><span>или</span><label>Вставить приватный ключ<textarea disabled={busy} rows={5} placeholder={'-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----'} value={profile.privateKey} onChange={e => setProfile({ ...profile, privateKey: e.target.value, identityFile: e.target.value ? "" : profile.identityFile })} /></label></div>
-        <label>Путь к скрипту<input disabled={busy} value={profile.scriptPath} onChange={e => setProfile({ ...profile, scriptPath: e.target.value })} /></label>
-        <label className="check"><input type="checkbox" disabled={busy} checked={profile.useSudo} onChange={e => setProfile({ ...profile, useSudo: e.target.checked })} /> Выполнять через sudo без запроса пароля</label>
+        <label>Адрес сервера<input disabled={busy} required placeholder="vpn.example.com или 203.0.113.10" value={draftProfile.host} onChange={e => setDraftProfile({ ...draftProfile, host: e.target.value })} /></label>
+        <div className="form-row"><label>Пользователь<input disabled={busy} required value={draftProfile.user} onChange={e => setDraftProfile({ ...draftProfile, user: e.target.value, useSudo: e.target.value !== "root" })} /></label><label>Порт<input disabled={busy} type="number" min="1" max="65535" value={draftProfile.port} onChange={e => setDraftProfile({ ...draftProfile, port: Number(e.target.value) })} /></label></div>
+        <div className="key-choice"><label>Путь к приватному ключу<input disabled={busy} placeholder="/Users/name/.ssh/id_ed25519" value={draftProfile.identityFile} onChange={e => setDraftProfile({ ...draftProfile, identityFile: e.target.value, privateKey: e.target.value ? "" : draftProfile.privateKey })} /></label><span>или</span><label>Вставить приватный ключ<textarea disabled={busy} rows={5} placeholder={'-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----'} value={draftProfile.privateKey} onChange={e => setDraftProfile({ ...draftProfile, privateKey: e.target.value, identityFile: e.target.value ? "" : draftProfile.identityFile })} /></label></div>
+        <label>Путь к скрипту<input disabled={busy} value={draftProfile.scriptPath} onChange={e => setDraftProfile({ ...draftProfile, scriptPath: e.target.value })} /></label>
+        <label className="check"><input type="checkbox" disabled={busy} checked={draftProfile.useSudo} onChange={e => setDraftProfile({ ...draftProfile, useSudo: e.target.checked })} /> Выполнять через sudo без запроса пароля</label>
         {!preferredProfile && !connectionIsSaved && <p className="hint">Чтобы включить автоматическое подключение, сначала сохраните профиль с путём к SSH-ключу.</p>}
       </div>
       <div className="connection-footer">
-        <button type="button" className="danger" disabled={busy || !selectedSavedProfile} onClick={() => setConfirmation({ action: "delete-profile", title: "Удалить профиль?", message: `${selectedSavedProfile!.name} — ${selectedSavedProfile!.host}` })}>Удалить</button>
+        <button type="button" className="danger" disabled={busy || !selectedSavedProfile} onClick={() => {
+          if (selectedSavedProfile) setConfirmation({ action: "delete-profile", id: selectedSavedProfile.id, title: "Удалить профиль?", message: `${selectedSavedProfile.name} — ${selectedSavedProfile.host}` });
+        }}>Удалить</button>
         <button type="button" className="secondary" disabled={busy} onClick={() => saveProfile(true)}>{savingProfile ? "Сохранено" : "Сохранить профиль"}</button>
         <ActionButton className="primary" disabled={busy} pending={isPending("connect")} during="Подключаемся…">Подключиться</ActionButton>
       </div>
     </form></div>}
 
     {showAdd && <div className="modal-backdrop"><form className="modal small" onSubmit={addClients}>
-      <div className="modal-head"><h2>Добавить клиентов</h2><button type="button" className="icon-button" disabled={busy} onClick={() => setShowAdd(false)}>×</button></div>
+      <div className="modal-head"><h2>Добавить клиентов</h2><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setShowAdd(false)}>×</button></div>
       <label>Имена<input autoFocus required disabled={busy} placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">Разделяйте пробелом или запятой</span></label>
       <label>Срок действия<select disabled={busy} value={expires} onChange={e => setExpires(e.target.value)}><option value="">Без срока</option><option value="1h">1 час</option><option value="12h">12 часов</option><option value="1d">1 день</option><option value="7d">7 дней</option><option value="30d">30 дней</option><option value="4w">4 недели</option></select></label>
       {supportsAddRoutes && <label>Маршруты (AllowedIPs)<input disabled={busy} value={allowedIps} onChange={e => setAllowedIps(e.target.value)} placeholder="192.0.2.0/24, 2001:db8::/32" /><span className="hint">Оставь пустым, чтобы использовать глобальные маршруты сервера.</span></label>}
@@ -940,7 +1149,7 @@ function App() {
     </form></div>}
 
     {expiryEditor && <div className="modal-backdrop"><form className="modal small" onSubmit={saveExpiry}>
-      <div className="modal-head"><div><p className="eyebrow">{expiryEditor.client}</p><h2>Срок действия</h2></div><button type="button" className="icon-button" aria-label="Закрыть" disabled={busy} onClick={() => setExpiryEditor(null)}>×</button></div>
+      <div className="modal-head"><div><p className="eyebrow">{expiryEditor.client}</p><h2>Срок действия</h2></div><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setExpiryEditor(null)}>×</button></div>
       <p className="modal-note" role="status">{isPending("expiry-read") ? "Запрашиваем текущий срок…" : `Текущий срок: ${expiryText(expiryEditor.current)}`}</p>
       <label>Действие<select disabled={busy} value={expiryEditor.action} onChange={e => setExpiryEditor({ ...expiryEditor, action: e.target.value as ExpiryAction })}>
         <option value="set">Задать срок от текущего момента</option><option value="extend" disabled={!canExtendExpiry}>Продлить</option><option value="clear">Снять ограничение по сроку</option>
@@ -952,7 +1161,7 @@ function App() {
     </form></div>}
 
     {editClient && <div className="modal-backdrop"><form className="modal small" onSubmit={modifyClient}>
-      <div className="modal-head"><div><p className="eyebrow">{editClient}</p><h2>Изменить конфигурацию</h2></div><button type="button" className="icon-button" disabled={busy} onClick={() => setEditClient(null)}>×</button></div>
+      <div className="modal-head"><div><p className="eyebrow">{editClient}</p><h2>Изменить конфигурацию</h2></div><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setEditClient(null)}>×</button></div>
       <label>Параметр<select disabled={busy} value={editParameter} onChange={e => setEditParameter(e.target.value)}><option>DNS</option><option>Endpoint</option><option>AllowedIPs</option><option>PersistentKeepalive</option></select></label>
       <label>Новое значение<input disabled={busy} autoFocus required placeholder={editParameter === "DNS" ? "1.1.1.1,1.0.0.1" : editParameter === "PersistentKeepalive" ? "25" : "Значение"} value={editValue} onChange={e => setEditValue(e.target.value)} /></label>
       <p className="modal-note">После изменения скрипт автоматически обновит QR-код и vpn:// URI.</p>
@@ -961,7 +1170,7 @@ function App() {
     </form></div>}
 
     {clientFiles && <div className="modal-backdrop"><div className="modal files-modal">
-      <div className="modal-head"><div><p className="eyebrow">{clientFiles.client}</p><h2>Файлы клиента</h2></div><button type="button" className="icon-button" disabled={busy} onClick={() => setClientFiles(null)}>×</button></div>
+      <div className="modal-head"><div><p className="eyebrow">{clientFiles.client}</p><h2>Файлы клиента</h2></div><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setClientFiles(null)}>×</button></div>
       {filesBusy ? <div className="files-loading" role="status"><i className="spinner dark" aria-hidden="true" />Получаем файлы с сервера…</div> : <>
         {clientFiles.artifacts.some(artifact => artifact.result.status === "fulfilled") &&
           <div className={`client-files-grid${qrFiles.length ? "" : " without-qr"}`}>
@@ -991,7 +1200,20 @@ function App() {
       {savedFile && <div className="saved-file"><span>✓</span><div><strong>Файл сохранён</strong><small>{savedFile.path}</small></div><button className="secondary" disabled={busy} onClick={() => revealItemInDir(savedFile.path)}>Показать в Finder</button></div>}
     </div></div>}
 
-    {confirmation && <div className="modal-backdrop"><div className="modal small"><div className="confirm-icon">!</div><div className="confirm-copy"><h2>{confirmation.title}</h2><p>{confirmation.message}</p></div><div className="confirm-actions"><button className="secondary" disabled={busy} onClick={() => setConfirmation(null)}>Отмена</button><ActionButton className="danger solid" disabled={busy} pending={isPending(confirmation.action)} during="Выполняем…" onClick={executeConfirmation}>Продолжить</ActionButton></div></div></div>}
+    {confirmation && <div className="modal-backdrop"><div className="modal small" role="alertdialog" aria-modal="true" aria-labelledby="confirmation-title" aria-describedby="confirmation-details" onKeyDown={event => {
+      if (event.key === "Escape") setConfirmation(null);
+    }}>
+      <div className="confirm-icon" aria-hidden="true">!</div>
+      <div className="confirm-copy">
+        <h2 id="confirmation-title">{confirmation.title}</h2>
+        <div id="confirmation-details">
+          {"profile" in confirmation && <p>SSH: <strong>{confirmation.profile.user}@{confirmation.profile.host}:{confirmation.profile.port}</strong></p>}
+          <p>{confirmation.message}</p>
+          {"clientNames" in confirmation && <p className="confirmation-clients">Клиенты: {confirmation.clientNames.join(", ")}</p>}
+        </div>
+      </div>
+      <div className="confirm-actions"><button className="secondary" autoFocus onClick={() => setConfirmation(null)}>Отмена</button><button className="danger solid" onClick={executeConfirmation}>Продолжить</button></div>
+    </div></div>}
   </div>
 }
 
