@@ -289,6 +289,7 @@ function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChang
 }
 
 function App() {
+  const [appVersion, setAppVersion] = useState("");
   const [draftProfile, setDraftProfile] = useState(initialProfile);
   const [clients, setClients] = useState<Client[]>([]);
   const [clientsStale, setClientsStale] = useState(true);
@@ -336,6 +337,10 @@ function App() {
 
   useEffect(() => {
     if (isTauri()) {
+      void import("@tauri-apps/api/app")
+        .then(({ getVersion }) => getVersion())
+        .then(setAppVersion)
+        .catch(error => console.error("Failed to read the application version", error));
       void invoke("show_main_window").catch(error => console.error("Failed to show the main window", error));
     }
   }, []);
@@ -1032,7 +1037,7 @@ function App() {
 
   return <div className="app-shell">
     <aside className="sidebar" inert={modalOpen}>
-      <div className="brand"><span className="brand-mark">A</span><div><strong>AmneziaWG</strong><small>Manager</small></div></div>
+      <div className="brand"><span className="brand-mark">A</span><div><strong>AmneziaWG</strong><small>Manager{appVersion && ` · ${appVersion}`}</small></div></div>
       <nav>
         {(["overview", "clients", "stats", "backups", "check", "diagnose"] as Page[]).map((item, index) => <button key={item} className={`nav-item ${page === item ? "active" : ""}`} onClick={() => navigate(item)} aria-busy={isPending(item) || undefined}><span>{isPending(item) ? <i className="button-spinner" aria-hidden="true" /> : ["◫", "♙", "⌁", "↻", "✓", "◇"][index]}</span>{pageMeta[item].title}</button>)}
         {supportsNetwork && <button className={`nav-item ${page === "network" ? "active" : ""}`} onClick={() => navigate("network")} aria-busy={isPending("network") || undefined}><span>{isPending("network") ? <i className="button-spinner" aria-hidden="true" /> : "⇄"}</span>Настройки сети</button>}
