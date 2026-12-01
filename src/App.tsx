@@ -310,6 +310,7 @@ function App() {
   const [operationResults, setOperationResults] = useState<ClientOperationResult[]>([]);
   const [showSettings, setShowSettings] = useState(false);
   const [connectionError, setConnectionError] = useState("");
+  const [failedConnection, setFailedConnection] = useState("");
   const [profileError, setProfileError] = useState("");
   const [showAdd, setShowAdd] = useState(false);
   const [newNames, setNewNames] = useState("");
@@ -397,8 +398,9 @@ function App() {
   const profile = server?.profile ?? initialProfile;
   const connected = server !== null;
   const connecting = pending?.action === "connect";
-  const connectionStatus = connected ? "Подключён" : connecting ? "Подключение…" : "Нет связи";
-  const connectionDotClass = connected ? "online" : connecting ? "connecting" : "";
+  const connectionOnline = connected && !failedConnection;
+  const connectionStatus = connecting ? "Подключение…" : failedConnection ? "Не удалось подключиться" : connected ? "Подключён" : "Нет связи";
+  const connectionDotClass = connecting ? "connecting" : failedConnection ? "failed" : connected ? "online" : "";
   const serverVersions = server?.versions ?? null;
   const hasDefaultPresharedKey = supportsVersion(serverVersions, 6, 3);
   const usePresharedKey = psk ?? hasDefaultPresharedKey;
@@ -552,8 +554,17 @@ function App() {
         setClientsStale(true);
         setSelected(new Set());
       }
-      if (connectTo) { setConnectionError(message); setShowSettings(true); }
-      setNotice(previous => ({ kind: "error", text: `${quiet && previous ? `${previous.text}\n` : ""}Не удалось загрузить список клиентов: ${message}` }));
+      if (connectTo) {
+        const target = `${targetProfile.user}@${serverAddress(targetProfile)}`;
+        const activeServer = connected ? ` Активный сервер: ${profile.user}@${serverAddress(profile)}.` : "";
+        const summary = `Не удалось подключиться к ${target}.${activeServer}`;
+        setFailedConnection(summary);
+        setConnectionError(`${summary}\n\n${message}`);
+        setNotice({ kind: "error", text: summary });
+        setShowSettings(true);
+      } else {
+        setNotice(previous => ({ kind: "error", text: `${quiet && previous ? `${previous.text}\n` : ""}Не удалось загрузить список клиентов: ${message}` }));
+      }
       return false;
     }
   }
@@ -561,6 +572,7 @@ function App() {
   function connect() {
     return perform("connect", async () => {
       setConnectionError("");
+      setFailedConnection("");
       setPage("overview");
       if (!await refresh({ connectTo: draftProfile })) return;
       setShowSettings(false);
@@ -1018,13 +1030,15 @@ function App() {
         <button className={`nav-item ${page === "module" ? "active" : ""}`} onClick={() => confirmRemote({ action: "repair-module", title: "Восстановить модуль?", message: "Будут проверены заголовки ядра, DKMS и сервис AmneziaWG." })} disabled={mutationDisabled}><span>⚒</span>Восстановить модуль</button>
         <button className={`nav-item ${page === "restart" ? "active" : ""}`} onClick={() => confirmRemote({ action: "restart", title: "Перезапустить сервис?", message: "Текущие VPN-соединения кратковременно прервутся." })} disabled={mutationDisabled}><span>↯</span>Перезапустить сервис</button>
       </nav>
-      <div className="sidebar-bottom"><button className="nav-item" disabled={busy} onClick={() => setShowSettings(true)}><span>⚙</span> Подключение</button><div className={`connection ${connectionDotClass}`}><i />{connecting ? "Подключение…" : connected ? profile.host : "Не подключено"}</div></div>
+      <div className="sidebar-bottom"><button className="nav-item" disabled={busy} onClick={() => setShowSettings(true)}><span>⚙</span> Подключение</button><div className={`connection ${connectionDotClass}`} title={failedConnection || undefined}><i />{connecting || failedConnection ? connectionStatus : connected ? profile.host : "Не подключено"}</div></div>
     </aside>
 
     <main className="content" inert={modalOpen}>
       <header><div><p className="eyebrow">{meta.eyebrow}</p><h1>{meta.title}</h1><p className="page-description">{meta.description}</p></div>
         <div className="header-actions">
-          {(page === "overview" || page === "clients") && <ActionButton className="secondary" onClick={() => perform("refresh", async () => { await refresh(); })} disabled={busy || !connected} pending={isPending("refresh")} during="Обновляем…">↻ Обновить</ActionButton>}
+          {(page === "overview" || page === "clients") && <ActionButton className="secondary" onClick={() => perform("refresh", async () => {
+            if (await refresh()) setFailedConnection("");
+          })} disabled={busy || !connected} pending={isPending("refresh")} during="Обновляем…">↻ Обновить</ActionButton>}
           {(page === "check" || page === "diagnose") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy || !connected} pending={isPending(page)} during="Проверяем…">↻ Обновить</ActionButton>}
           {(page === "network" || page === "stats" || page === "backups") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy || !connected} pending={isPending(page)} during="Обновляем…">↻ Обновить</ActionButton>}
           {page === "clients" && <button className="primary" onClick={() => { setPsk(null); setNotice(null); setShowAdd(true) }} disabled={mutationDisabled}>＋ Добавить клиента</button>}
@@ -1053,7 +1067,7 @@ function App() {
       </section>}
 
       {page === "overview" ? <>
-        <section className="metrics"><article><span className={`metric-icon ${connected ? "green" : connecting ? "blue" : "red"}`}>{connected ? "✓" : connecting ? "⟳" : "✕"}</span><div><small>Состояние</small><strong>{connectionStatus}</strong></div></article><article><span className="metric-icon blue">♙</span><div><small>Всего клиентов</small><strong>{clientsStale ? "—" : clients.length}</strong></div></article><article><span className="metric-icon violet">⌁</span><div><small>Активны сейчас</small><strong>{clientsStale ? "—" : activeCount}</strong></div></article></section>
+        <section className="metrics"><article><span className={`metric-icon ${connecting ? "blue" : connectionOnline ? "green" : "red"}`}>{connecting ? "⟳" : connectionOnline ? "✓" : "✕"}</span><div><small>Состояние</small><strong>{connectionStatus}</strong></div></article><article><span className="metric-icon blue">♙</span><div><small>Всего клиентов</small><strong>{clientsStale ? "—" : clients.length}</strong></div></article><article><span className="metric-icon violet">⌁</span><div><small>Активны сейчас</small><strong>{clientsStale ? "—" : activeCount}</strong></div></article></section>
         <section className="overview-grid"><button onClick={() => navigate("check")}><span>✓</span><div><strong>Проверить сервер</strong><small>Сервис, порт, firewall и forwarding</small></div></button><button onClick={() => navigate("stats")}><span>⌁</span><div><strong>Посмотреть статистику</strong><small>Трафик и последние подключения</small></div></button><button onClick={() => navigate("backups")}><span>↻</span><div><strong>Резервные копии</strong><small>Конфиги, ключи и сроки клиентов</small></div></button></section>
         <section className="panel server-card"><div className="panel-title"><div><h2>Текущее подключение</h2><p>Параметры активного SSH-сеанса</p></div></div><dl><div><dt>Сервер</dt><dd>{connecting ? "Подключение…" : connected ? profile.host : "Не подключено"}</dd></div><div><dt>Пользователь</dt><dd>{profile.user}</dd></div><div><dt>Скрипт</dt><dd className="mono">{profile.scriptPath}</dd></div><div><dt>Версия скрипта</dt><dd>{serverVersions?.script_version ?? (connected ? "Не определена" : "—")}</dd></div>{serverVersions?.common_version && <div><dt>Версия библиотеки</dt><dd>{serverVersions.common_version}</dd></div>}</dl></section>
       </> : page === "clients" ? <>
