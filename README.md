@@ -15,7 +15,9 @@
 
 ## Установка
 
-Пакеты публикуются на странице [GitHub Releases](https://github.com/dima-bzz/amneziawg-manager/releases).
+На странице [GitHub Releases](https://github.com/dima-bzz/amneziawg-manager/releases)
+доступны универсальный DMG для macOS (Intel и Apple Silicon) и пакеты DEB, RPM
+и AppImage для Linux x64 и ARM64.
 
 | Платформа | Архитектура | Пакеты |
 | --- | --- | --- |
@@ -49,7 +51,7 @@
 ## Архитектура
 
 ```text
-AmneziaWG Manager на macOS или Linux
+AmneziaWG Manager
         │
         │ SSH по ключу
         ▼
@@ -77,8 +79,9 @@ VPN управляется через разрешённый список ком
 - Rust stable;
 - OpenSSH;
 - на macOS — Xcode Command Line Tools или Xcode;
-- на Linux — системные зависимости из шага `Install Linux dependencies` в
-  [`.github/workflows/build.yml`](.github/workflows/build.yml) (CI использует Ubuntu 22.04).
+- для сборки на Ubuntu 22.04 — `build-essential`, `libwebkit2gtk-4.1-dev`,
+  `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libssl-dev`,
+  `libfuse2`, `patchelf`, `xdg-utils` и `file`.
 
 ## Запуск из исходников
 
@@ -100,12 +103,6 @@ pnpm tauri build --bundles app
 ```bash
 pnpm tauri build --bundles deb,rpm,appimage
 ```
-
-Релиз собирается вручную через GitHub Actions → **Build Desktop** → **Run workflow**.
-Версия приложения берётся из поля `version` в [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json).
-Заголовок релиза — версия без `v`, например `1.1.0`; тег — `v1.1.0`. Описание
-начинается со строки `AmneziaWG Manager 1.1.0`. Установщик macOS называется
-`AmneziaWG.Manager_1.1.0_universal.dmg`. В релиз также добавляется `SHA256SUMS.txt`.
 
 ## Подключение
 
@@ -173,9 +170,9 @@ installed with `amneziawg-installer`. It connects over SSH and delegates VPN
 operations to the server's existing `manage_amneziawg.sh`; no web panel, agent,
 database, Docker container, or additional open port is required.
 
-The current workflow publishes a universal macOS DMG (Intel and Apple Silicon)
-and DEB, RPM, and AppImage packages for both Linux x64 and Linux ARM64 to
-[GitHub Releases](https://github.com/dima-bzz/amneziawg-manager/releases).
+[GitHub Releases](https://github.com/dima-bzz/amneziawg-manager/releases) provides
+a universal macOS DMG (Intel and Apple Silicon) and DEB, RPM, and AppImage packages
+for both Linux x64 and Linux ARM64.
 Linux requires OpenSSH (`/usr/bin/ssh`). macOS builds are
 ad-hoc signed and are not notarized. Windows is not supported.
 
@@ -195,11 +192,5 @@ refresh the server state and verify that the previous command has finished befor
 retrying. Failed client or traffic refreshes mark the data as stale, and actions
 on stale client rows are disabled. The client list is reloaded after a backup restore.
 
-To build from source, use Node.js 24, pnpm 10, and stable Rust. See the
-[build workflow](.github/workflows/build.yml) for Linux system dependencies.
-Run the **Build Desktop** workflow manually to publish a release. The application
-version comes from [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json).
-The release title uses the version without `v` (for example, `1.1.0`), and the tag
-is `v1.1.0`. The release notes begin with `AmneziaWG Manager 1.1.0`.
-The macOS installer is
-`AmneziaWG.Manager_1.1.0_universal.dmg`.
+To build from source, use Node.js 24, pnpm 10, and stable Rust. See
+[the requirements above](#требования) for platform-specific dependencies.
