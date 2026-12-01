@@ -491,6 +491,7 @@ function App() {
         throw "MANAGE_REPORT_UNKNOWN: сервер не вернул полный отчёт об операции";
       }
       const result = { ...received, success: received.success && (!json || received.report?.ok === true) };
+      if (targetProfile === profile && (result.success || result.health)) setFailedConnection("");
       setLastCommand(result.displayCommand); setOutput(formatOutput(result));
       setNotice({ kind: result.success ? "success" : "error", text: describeOperation(result, json) });
       setOperationResults(result.report?.results ?? []);
@@ -544,6 +545,7 @@ function App() {
       setClients(jsonClients.map(client => ({ ...client, status: clientStatus(client), expiry_display: expiryByName.get(client.name) })));
       setClientsStale(false);
       setSelected(new Set());
+      setFailedConnection("");
       if (!quiet) {
         setServer({ profile: targetProfile, versions });
         setLastCommand(result.displayCommand);
@@ -645,6 +647,7 @@ function App() {
         ...current, port: port.number, portError: null,
         exitIp: exitIp?.address ?? (result.success ? "" : null), exitIpOnInterface: exitIp?.on_interface ?? null,
       }));
+      setFailedConnection("");
       return { ok: true, command };
     } catch (error) {
       setNetworkStatus(current => ({ ...current, port: null, exitIp: null, exitIpOnInterface: null, portError: `Не удалось проверить настройки VPN: ${sshErrorText(error)}` }));
@@ -662,6 +665,7 @@ function App() {
         throw new Error(result.report?.error || `Проверка запрета: код ${result.exitCode}`);
       }
       setNetworkStatus(current => ({ ...current, block, blockError: null }));
+      setFailedConnection("");
       return { ok: true, command };
     } catch (error) {
       setNetworkStatus(current => ({ ...current, block: null, blockError: `Не удалось проверить запрет: ${sshErrorText(error)}` }));
@@ -794,7 +798,9 @@ function App() {
   async function loadBackups(showCount = true) {
     setBackupError("");
     try {
-      const items = await invoke<Backup[]>("list_backups", { profile }); setBackups(items);
+      const items = await invoke<Backup[]>("list_backups", { profile });
+      setBackups(items);
+      setFailedConnection("");
       if (showCount) setNotice({ kind: "success", text: `Найдено резервных копий: ${items.length}` });
       return true;
     } catch (error) {
@@ -1051,9 +1057,7 @@ function App() {
     <main className="content" inert={modalOpen}>
       <header><div><p className="eyebrow">{meta.eyebrow}</p><h1>{meta.title}</h1><p className="page-description">{meta.description}</p></div>
         <div className="header-actions">
-          {(page === "overview" || page === "clients") && <ActionButton className="secondary" onClick={() => perform("refresh", async () => {
-            if (await refresh()) setFailedConnection("");
-          })} disabled={busy || !connected} pending={isPending("refresh")} during="Обновляем…">↻ Обновить</ActionButton>}
+          {(page === "overview" || page === "clients") && <ActionButton className="secondary" onClick={() => perform("refresh", async () => { await refresh(); })} disabled={busy || !connected} pending={isPending("refresh")} during="Обновляем…">↻ Обновить</ActionButton>}
           {(page === "check" || page === "diagnose") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy || !connected} pending={isPending(page)} during="Проверяем…">↻ Обновить</ActionButton>}
           {(page === "network" || page === "stats" || page === "backups") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy || !connected} pending={isPending(page)} during="Обновляем…">↻ Обновить</ActionButton>}
           {page === "clients" && <button className="primary" onClick={() => { setPsk(null); setNotice(null); setShowAdd(true) }} disabled={mutationDisabled}>＋ Добавить клиента</button>}
