@@ -213,7 +213,6 @@ jobs:
             fi
 
             echo
-            echo
             echo "## Downloads"
             echo
             echo "| Platform | Architecture | Package |"
