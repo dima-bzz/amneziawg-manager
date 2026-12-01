@@ -198,18 +198,31 @@ jobs:
             RANGE="HEAD"
           fi
 
+          CI_COMMIT_PATTERN='^- ci(\([^)]+\))?!?:'
+          CHANGES=$(git log "$RANGE" --no-merges --format='%H' | while IFS= read -r commit; do
+            entry=$(git show --no-patch --format='- %s (%h)' "$commit")
+            if [[ "$entry" =~ $CI_COMMIT_PATTERN ]]; then
+              continue
+            fi
+
+            trailers=$(git show --no-patch --format='%(trailers:key=Release-Notes,valueonly,unfold)' "$commit")
+            if grep -Fxq 'skip' <<< "$trailers"; then
+              continue
+            fi
+
+            printf '%s\n' "$entry"
+          done)
+
           {
             echo "## AmneziaWG Manager ${VERSION}"
             echo
             echo "## What's Changed"
             echo
 
-            if [ -n "$(git log "$RANGE" --no-merges --oneline)" ]; then
-              git log "$RANGE" \
-                --no-merges \
-                --pretty=format:'- %s (%h)'
+            if [ -n "$CHANGES" ]; then
+              printf '%s\n' "$CHANGES"
             else
-              echo "- No new commits. Rebuild only."
+              echo "- No changes to list."
             fi
 
             echo
