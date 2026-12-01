@@ -199,7 +199,7 @@ jobs:
           fi
 
           {
-            echo "AmneziaWG Manager ${VERSION}"
+            echo "## AmneziaWG Manager ${VERSION}"
             echo
             echo "## What's Changed"
             echo
@@ -228,13 +228,6 @@ jobs:
               echo
               echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREVIOUS_TAG}...${GITHUB_SHA}"
             fi
-
-            echo
-            echo "## Build information"
-            echo
-            echo "- Commit: ${GITHUB_SHA}"
-            echo "- [GitHub Actions run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
-
           } > release-notes.md
 
           cat release-notes.md
