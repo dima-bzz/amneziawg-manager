@@ -603,7 +603,15 @@ function App() {
       if (target === "clients") { await refresh(); return }
       if (target === "backups") { await loadBackups(); return }
       if (target === "network") {
-        await Promise.all([readNetworkHealth(), supportsBlockRu ? readBlockRu() : Promise.resolve()]);
+        const [health, block] = await Promise.all([readNetworkHealth(), supportsBlockRu ? readBlockRu() : null]);
+        setLastCommand([health.command, block?.command].filter(Boolean).join(" · "));
+        if (health.ok && block?.ok !== false) {
+          setNotice({ kind: "success", text: "Настройки сети загружены" });
+        } else if (health.ok || block?.ok) {
+          setNotice({ kind: "warning", text: "Настройки сети загружены частично" });
+        } else {
+          setNotice({ kind: "error", text: "Не удалось загрузить настройки сети" });
+        }
         return;
       }
       if (target === "check") { await checkServer(); return }
@@ -622,33 +630,37 @@ function App() {
   }
 
   async function readNetworkHealth() {
+    let command = "";
     try {
       const result = await invoke<Result>("run_manage", { profile, request: { action: "check", json: true } });
+      command = result.displayCommand;
       if (!result.health) throw new Error(result.report?.error || `Проверка сервера: код ${result.exitCode}`);
       const { port, exit_ip: exitIp } = result.health;
       setNetworkStatus(current => ({
         ...current, port: port.number, portError: null,
         exitIp: exitIp?.address ?? (result.success ? "" : null), exitIpOnInterface: exitIp?.on_interface ?? null,
       }));
-      return true;
+      return { ok: true, command };
     } catch (error) {
       setNetworkStatus(current => ({ ...current, port: null, exitIp: null, exitIpOnInterface: null, portError: `Не удалось проверить настройки VPN: ${sshErrorText(error)}` }));
-      return false;
+      return { ok: false, command };
     }
   }
 
   async function readBlockRu() {
+    let command = "";
     try {
       const result = await invoke<Result>("run_manage", { profile, request: { action: "block-ru", blockRuAction: "status", json: true } });
+      command = result.displayCommand;
       const block = result.report?.network;
       if (!result.success || !result.report?.ok || block?.command !== "block-ru") {
         throw new Error(result.report?.error || `Проверка запрета: код ${result.exitCode}`);
       }
       setNetworkStatus(current => ({ ...current, block, blockError: null }));
-      return true;
+      return { ok: true, command };
     } catch (error) {
       setNetworkStatus(current => ({ ...current, block: null, blockError: `Не удалось проверить запрет: ${sshErrorText(error)}` }));
-      return false;
+      return { ok: false, command };
     }
   }
 
@@ -917,8 +929,8 @@ function App() {
       setRecoveries(current => ({ ...current, [address]: { ...recovery, checked: false } }));
       let verified: boolean;
       if (recovery.scope === "network") {
-        const checks = await Promise.all([readNetworkHealth(), supportsBlockRu ? readBlockRu() : Promise.resolve(true)]);
-        verified = checks.every(Boolean);
+        const [health, block] = await Promise.all([readNetworkHealth(), supportsBlockRu ? readBlockRu() : null]);
+        verified = health.ok && block?.ok !== false;
       } else if (recovery.scope === "check") {
         verified = await checkServer();
       } else if (recovery.scope === "restore") {
@@ -1043,7 +1055,7 @@ function App() {
         </div>
       </header>
 
-      {displayedNotice && <div className={`notice ${displayedNotice.kind}`} role="status"><span>{busy ? <i className="spinner" aria-hidden="true" /> : displayedNotice.kind === "success" ? "✓" : "!"}</span><strong>{displayedNotice.text}</strong>{!busy && lastCommand && <small>{lastCommand}</small>}</div>}
+      {displayedNotice && <div className={`notice ${displayedNotice.kind}`} role="status"><span>{busy ? <i className="spinner" aria-hidden="true" /> : displayedNotice.kind === "success" ? "✓" : "!"}</span><strong>{displayedNotice.text}</strong>{!busy && lastCommand && <small title={lastCommand}>{lastCommand}</small>}</div>}
       {recovery && <div className="notice warning recovery-notice" role="alert">
         <span>!</span><strong>Результат команды неизвестен: {recovery.message}. {recovery.checked
           ? "Состояние перечитано. Разрешайте повтор только после того, как убедитесь, что прежняя команда завершилась."
