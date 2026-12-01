@@ -831,7 +831,7 @@ function App() {
         <div className="header-actions">
           {(page === "overview" || page === "clients") && <ActionButton className="secondary" onClick={() => perform("refresh", () => refresh(page))} disabled={busy} pending={isPending("refresh")} during="Обновляем…">↻ Обновить</ActionButton>}
           {(page === "check" || page === "diagnose") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy} pending={isPending(page)} during="Проверяем…">↻ Обновить</ActionButton>}
-          {page === "network" && <ActionButton className="secondary" onClick={() => navigate("network")} disabled={busy} pending={isPending("network")} during="Обновляем…">↻ Обновить</ActionButton>}
+          {(page === "network" || page === "stats" || page === "backups") && <ActionButton className="secondary" onClick={() => navigate(page)} disabled={busy} pending={isPending(page)} during="Обновляем…">↻ Обновить</ActionButton>}
           {page === "clients" && <button className="primary" onClick={() => { setPsk(null); setNotice(null); setShowAdd(true) }} disabled={busy}>＋ Добавить клиента</button>}
         </div>
       </header>
@@ -872,12 +872,14 @@ function App() {
             </tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody>
           </table></div>
         </section>
-      </> : page === "stats" ? <section className="panel stats-panel"><div className="panel-title"><div><h2>Трафик клиентов</h2><p>Данные команды stats --json</p></div><ActionButton className="secondary" disabled={busy} pending={isPending("stats")} during="Обновляем…" onClick={() => navigate("stats")}>Обновить</ActionButton></div><div className="table-wrap"><table><thead><tr><th>Клиент</th><th>IP</th><th>Получено</th><th>Отправлено</th><th>Последний handshake</th><th>Статус</th></tr></thead><tbody>{stats.length ? stats.map(row => <tr key={row.name}><td><strong>{row.name}</strong></td><td className="mono">{row.ip ?? "—"}</td><td>{bytes(row.rx)}</td><td>{bytes(row.tx)}</td><td>{row.last_handshake ? new Date(row.last_handshake * 1000).toLocaleString("ru-RU") : "Никогда"}</td><td><span className="status">{row.status ?? "Нет данных"}</span></td></tr>) : <tr><td className="empty" colSpan={6}>{isPending("stats") ? "Загружаем статистику…" : "Статистика отсутствует"}</td></tr>}</tbody></table></div></section>
+      </> : page === "stats" ? <section className="panel stats-panel">
+        <div className="panel-title"><div><h2>Трафик клиентов</h2><p>Данные команды stats --json</p></div></div>
+        <div className="table-wrap"><table><thead><tr><th>Клиент</th><th>IP</th><th>Получено</th><th>Отправлено</th><th>Последний handshake</th><th>Статус</th></tr></thead><tbody>{stats.length ? stats.map(row => <tr key={row.name}><td><strong>{row.name}</strong></td><td className="mono">{row.ip ?? "—"}</td><td>{bytes(row.rx)}</td><td>{bytes(row.tx)}</td><td>{row.last_handshake ? new Date(row.last_handshake * 1000).toLocaleString("ru-RU") : "Никогда"}</td><td><span className="status">{row.status ?? "Нет данных"}</span></td></tr>) : <tr><td className="empty" colSpan={6}>{isPending("stats") ? "Загружаем статистику…" : "Статистика отсутствует"}</td></tr>}</tbody></table></div>
+      </section>
       : page === "backups" ? <section className="panel backups-panel">
-        <div className="panel-title"><div><h2>Резервные копии</h2><p>Архивы из каталога сервера</p></div><div className="selection-actions">
-          <ActionButton className="secondary" disabled={busy} pending={isPending("backups")} during="Обновляем…" onClick={() => perform("backups", loadBackups)}>Обновить список</ActionButton>
+        <div className="panel-title"><div><h2>Резервные копии</h2><p>Архивы из каталога сервера</p></div>
           <ActionButton className="primary" disabled={busy} pending={isPending("backup")} during="Создаём копию…" onClick={createBackup}>Создать копию</ActionButton>
-        </div></div>
+        </div>
         <div className="backup-list">{backups.length ? backups.map(item => {
           const downloading = isPending("download-backup", item.path);
           return <article key={item.path} className={downloading ? "downloading" : ""}>
