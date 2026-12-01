@@ -114,8 +114,8 @@ pnpm tauri build --bundles deb,rpm,appimage
    можно сохранить заранее кнопкой **Сохранить профиль**.
 
 Если сохранён один профиль с путём к SSH-ключу, приложение подключится к нему
-при запуске даже без звезды. Если профилей несколько, автоподключение работает
-только для профиля, отмеченного звездой рядом с заголовком окна подключения.
+при запуске, даже если он не выбран по умолчанию. Если профилей несколько,
+автоподключение работает только для профиля по умолчанию.
 Если автоматически подключиться не удалось, откроется окно с причиной ошибки.
 Изменения в форме вступают в силу после успешного подключения. Подтверждение
 удаления клиентов показывает сервер и список клиентов, к которым будет применена команда.
@@ -177,8 +177,8 @@ Linux requires OpenSSH (`/usr/bin/ssh`). macOS builds are
 ad-hoc signed and are not notarized. Windows is not supported.
 
 On launch, the app automatically connects to the only saved profile with an SSH
-key file, even if it is not starred. If several profiles are saved, only the starred
-default is used for automatic connection. If the connection fails, the connection
+key file, even if it is not set as the default. If several profiles are saved, only
+the default profile is used for automatic connection. If the connection fails, the connection
 window shows the error. Pasted private keys are never saved in profiles. Changes to
 connection settings take effect after a successful connection. Client deletion prompts
 show the active server and the affected clients.
