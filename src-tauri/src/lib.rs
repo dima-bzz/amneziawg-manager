@@ -242,11 +242,31 @@ struct ServerHealth {
     protocol_error: Option<String>,
     #[serde(skip_deserializing)]
     versions: Option<ServerVersions>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    endpoint: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    exit_ip: Option<Option<Ipv4Addr>>,
     #[serde(skip_deserializing)]
-    exit_ip: Option<ExitIpHealth>,
+    exit_ip_on_interface: Option<bool>,
 }
 
-#[derive(Debug, Serialize)]
+fn deserialize_present_field<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    // Keep an explicit JSON null distinct from a field missing on an older server.
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 struct ExitIpHealth {
     address: Ipv4Addr,
     on_interface: bool,
@@ -820,12 +840,19 @@ fn parse_manage_report(action: &str, stdout: &str) -> Option<ManageReport> {
 fn parse_server_health(stdout: &str, stderr: &str) -> Option<ServerHealth> {
     let mut health: ServerHealth = serde_json::from_str(stdout).ok()?;
     health.versions = ServerVersions::from_check(stdout);
-    health.exit_ip = parse_checked_exit_ip(stderr);
+    if let Some(checked) = parse_checked_exit_ip(stderr) {
+        if health.exit_ip.is_none() {
+            health.exit_ip = Some(Some(checked.address));
+        }
+        if health.exit_ip.flatten() == Some(checked.address) {
+            health.exit_ip_on_interface = Some(checked.on_interface);
+        }
+    }
     Some(health)
 }
 
 fn parse_checked_exit_ip(stderr: &str) -> Option<ExitIpHealth> {
-    // The check JSON does not include the exit IP; the address is logged in stderr.
+    // Older check responses only report this address in stderr. The interface check is still text-only.
     let mut messages = stderr.lines().filter_map(|line| {
         let (_, entry) = line.strip_prefix('[')?.split_once("] ")?;
         let (level, message) = entry.split_once(": ")?;
@@ -1288,6 +1315,9 @@ mod tests {
         assert!(!legacy.service.active);
         assert!(legacy.versions.is_none());
         assert!(legacy.port.init_mismatch.is_none());
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("endpoint").is_none());
+        assert!(legacy_json.get("exit_ip").is_none());
 
         check["script_version"] = "6.4.0".into();
         check["protocol"] = "3.1".into();
@@ -1298,6 +1328,38 @@ mod tests {
         assert_eq!(current.port.source.as_deref(), Some("listen_port"));
         assert_eq!(current.port.init_mismatch, Some(true));
         assert_eq!(current.protocol.as_deref(), Some("3.1"));
+
+        let diagnostics = concat!(
+            "[2026-11-30 15:48:25] INFO: Exit address:\n",
+            "[2026-11-30 15:48:25] ERROR:  - 203.0.113.7 is not on any server interface: warning\n",
+        );
+        let legacy = parse_server_health(&check.to_string(), diagnostics).unwrap();
+        let legacy_json = serde_json::to_value(legacy).unwrap();
+        assert_eq!(legacy_json["exit_ip"], "203.0.113.7");
+        assert_eq!(legacy_json["exit_ip_on_interface"], false);
+
+        check["script_version"] = "6.5.0".into();
+        check["exit_ip"] = "198.51.100.7".into();
+        for endpoint in ["203.0.113.1", "vpn.example.com", "[2001:db8::1]"] {
+            check["endpoint"] = endpoint.into();
+            let health = parse_server_health(&check.to_string(), diagnostics).unwrap();
+            let json = serde_json::to_value(health).unwrap();
+            assert_eq!(json["endpoint"], endpoint);
+            assert_eq!(json["exit_ip"], "198.51.100.7");
+            assert!(json["exit_ip_on_interface"].is_null());
+        }
+
+        check["exit_ip"] = "203.0.113.7".into();
+        let health = parse_server_health(&check.to_string(), diagnostics).unwrap();
+        assert_eq!(health.exit_ip_on_interface, Some(false));
+
+        check["endpoint"] = serde_json::Value::Null;
+        check["exit_ip"] = serde_json::Value::Null;
+        let health = parse_server_health(&check.to_string(), diagnostics).unwrap();
+        let json = serde_json::to_value(health).unwrap();
+        assert_eq!(json.get("endpoint"), Some(&serde_json::Value::Null));
+        assert_eq!(json.get("exit_ip"), Some(&serde_json::Value::Null));
+        assert!(json["exit_ip_on_interface"].is_null());
     }
 
     #[test]

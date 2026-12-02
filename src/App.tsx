@@ -17,7 +17,7 @@ type NetworkReport = BlockRuReport
   | { command: "port"; old: number; new: number; changed: boolean; init_synced: boolean | null; regenerated: number | null; failed: number | null }
   | { command: "exit-ip"; exit_ip: string; changed: boolean };
 type NetworkChange = { action: "port"; listenPort: number } | { action: "exit-ip"; exitIp: string } | { action: "block-ru"; blockRuAction: "on" | "off" };
-type NetworkStatus = { port: number | null; portError: string | null; exitIp: string | null; exitIpOnInterface: boolean | null; block: BlockRuReport | null; blockError: string | null; output: string };
+type NetworkStatus = { port: number | null; portError: string | null; endpoint?: string | null; exitIp: string | null; exitIpOnInterface: boolean | null; block: BlockRuReport | null; blockError: string | null; output: string };
 type ManageReport = {
   ok: boolean;
   error: string | null;
@@ -41,7 +41,9 @@ type ServerHealth = {
   protocol: string | null;
   protocol_error: string | null;
   versions: ServerVersions | null;
-  exit_ip: { address: string; on_interface: boolean } | null;
+  endpoint?: string | null;
+  exit_ip?: string | null;
+  exit_ip_on_interface: boolean | null;
 };
 type Page = "overview" | "clients" | "stats" | "backups" | "check" | "diagnose" | "module" | "restart" | "network";
 type ConfirmationCopy = { title: string; message: string };
@@ -75,6 +77,8 @@ const clientArtifactTypes = [
   { kind: "vpnqr", label: "QR для Amnezia VPN (vpn://)", image: true },
 ] as const;
 const emptyNetworkStatus: NetworkStatus = { port: null, portError: null, exitIp: null, exitIpOnInterface: null, block: null, blockError: null, output: "" };
+const automaticEndpointText = "Определяется автоматически при создании клиента";
+const unconfiguredExitIpText = "Отдельный адрес выхода не настроен";
 const networkActions = new Set(["port", "exit-ip", "block-ru"]);
 const clientChangeActions = new Set(["add", "remove", "regen", "modify", "expiry"]);
 const jsonResultActions = new Set(["add", "remove", "regen", "modify", "backup", "restore", "check", "restart", "repair-module", "expiry", ...networkActions]);
@@ -228,11 +232,12 @@ function ServerHealthDetails({ health, versions }: { health: ServerHealth; versi
     ["Версия скрипта", versions?.script_version ?? "—"],
     ["Версия библиотеки", versions?.common_version ?? "—"],
   ];
-  if (health.exit_ip) info.push(["Адрес выхода", health.exit_ip.address]);
+  if (health.endpoint !== undefined) info.push(["Адрес входа", health.endpoint ?? automaticEndpointText]);
+  if (health.exit_ip !== undefined) info.push(["Адрес выхода", health.exit_ip ?? unconfiguredExitIpText]);
   return <>
     <dl className="health-grid">{info.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
     {port.init_mismatch && <p className="health-warning">Настройка порта в awgsetup_cfg.init отсутствует или не совпадает с ListenPort.</p>}
-    {health.exit_ip?.on_interface === false && <p className="health-warning">Настроенный адрес выхода отсутствует на сетевых интерфейсах сервера.</p>}
+    {health.exit_ip_on_interface === false && <p className="health-warning">Настроенный адрес выхода отсутствует на сетевых интерфейсах сервера.</p>}
   </>;
 }
 
@@ -251,6 +256,7 @@ function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChang
     <section className="panel network-panel">
       <div className="panel-title"><div><h2>UDP-порт VPN</h2><p>Порт, указанный в конфигурации сервера</p></div></div>
       <div className="network-panel-body">
+        {status.endpoint !== undefined && <p>Адрес входа: <strong>{status.endpoint ?? automaticEndpointText}</strong></p>}
         <p>Текущий порт: <strong>{status.port === 0 ? "Не определён" : status.port ?? "—"}</strong></p>
         {status.portError && <p className="inline-error">{status.portError}</p>}
         <form className="network-form" onSubmit={event => { event.preventDefault(); onChange({ action: "port", listenPort: Number(port) }); }}>
@@ -262,7 +268,7 @@ function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChang
     <section className="panel network-panel">
       <div className="panel-title"><div><h2>Адрес выхода</h2><p>Отдельный IPv4, с которого трафик клиентов выходит в интернет</p></div></div>
       <div className="network-panel-body">
-        <p>Текущий адрес: <strong>{status.exitIp === null ? (busy ? "—" : "Не удалось определить") : status.exitIp || "Отдельный адрес не настроен"}</strong></p>
+        <p>Текущий адрес: <strong>{status.exitIp === null ? (busy ? "—" : "Не удалось определить") : status.exitIp || unconfiguredExitIpText}</strong></p>
         {status.exitIpOnInterface === false && <p className="inline-error">Настроенный адрес отсутствует на сетевых интерфейсах сервера.</p>}
         <p>Адрес должен быть назначен внешнему интерфейсу сервера.</p>
         <form className="network-form" onSubmit={event => { event.preventDefault(); onChange({ action: "exit-ip", exitIp: exitIp.trim() }); }}>
@@ -642,15 +648,16 @@ function App() {
       const result = await invoke<Result>("run_manage", { profile, request: { action: "check", json: true } });
       command = result.displayCommand;
       if (!result.health) throw new Error(result.report?.error || `Проверка сервера: код ${result.exitCode}`);
-      const { port, exit_ip: exitIp } = result.health;
+      const { port, endpoint, exit_ip: exitIp, exit_ip_on_interface: exitIpOnInterface } = result.health;
       setNetworkStatus(current => ({
-        ...current, port: port.number, portError: null,
-        exitIp: exitIp?.address ?? (result.success ? "" : null), exitIpOnInterface: exitIp?.on_interface ?? null,
+        ...current, port: port.number, portError: null, endpoint,
+        exitIp: exitIp === undefined && !result.success ? null : exitIp ?? "",
+        exitIpOnInterface,
       }));
       setFailedConnection("");
       return { ok: true, command };
     } catch (error) {
-      setNetworkStatus(current => ({ ...current, port: null, exitIp: null, exitIpOnInterface: null, portError: `Не удалось проверить настройки VPN: ${sshErrorText(error)}` }));
+      setNetworkStatus(current => ({ ...current, port: null, endpoint: undefined, exitIp: null, exitIpOnInterface: null, portError: `Не удалось проверить настройки VPN: ${sshErrorText(error)}` }));
       return { ok: false, command };
     }
   }
