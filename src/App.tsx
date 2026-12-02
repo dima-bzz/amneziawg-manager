@@ -1133,12 +1133,15 @@ function App() {
         <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions">
           <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={() => confirmRemote({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", clientNames: clients.map(client => client.name), message: "Будут обновлены .conf, QR-коды и vpn:// URI клиентов из текущего списка. Новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>
           {supportsRouteReset && <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={confirmRouteReset}>Сбросить маршруты</button>}
-          {selected.size > 0 && <>
-            <ActionButton className="secondary" disabled={clientActionsDisabled} pending={isPending("regen-selected")} during="Перевыпускаем…" onClick={regenerateSelected}>Только выбранные</ActionButton>
-            <button className="danger" disabled={clientActionsDisabled} onClick={() => confirmRemote({ action: "remove", title: "Удалить клиентов?", message: "Доступ к VPN для выбранных клиентов будет удалён.", clientNames: [...selected] })}>Удалить ({selected.size})</button>
-          </>}
         </div></div>
           {clientsStale && connected && <div className="notice warning data-warning" role="status"><strong>Список клиентов не актуален. Обновите его, чтобы выполнять действия над клиентами.</strong></div>}
+          {selected.size > 0 && <div className="client-selection-bar">
+            <span role="status">Выбрано: {selected.size}</span>
+            <div className="selection-actions">
+              <ActionButton className="secondary" disabled={clientActionsDisabled} pending={isPending("regen-selected")} during="Перевыпускаем…" onClick={regenerateSelected}>Перевыпустить конфиги</ActionButton>
+              <button className="danger" disabled={clientActionsDisabled} onClick={() => confirmRemote({ action: "remove", title: "Удалить клиентов?", message: "Доступ к VPN для выбранных клиентов будет удалён.", clientNames: [...selected] })}>Удалить</button>
+            </div>
+          </div>}
           <div className="table-wrap"><table>
             <thead><tr><th></th><th>Имя</th><th>IPv4</th><th>IPv6</th><th>Статус</th><th>Срок действия</th><th></th></tr></thead>
             <tbody>{clients.length ? clients.map(client => <tr key={client.name}>

@@ -62,7 +62,22 @@ button[aria-busy="true"] { cursor: default; opacity: .9; }
 @media (max-width: 1050px) { .content { padding: 32px 26px; }.metrics { grid-template-columns: 1fr 1fr 1fr; }.sidebar { width: 205px; }.content { width: calc(100% - 205px); margin-left: 205px; } }
 
 .backup-actions { display: flex; flex-shrink: 0; gap: 7px; }
+.clients-panel .panel-title { gap: 12px; }
 .clients-panel .selection-actions { flex-wrap: wrap; justify-content: flex-end; }
+.client-selection-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 20px;
+  border-bottom: 1px solid #edf0f2;
+  background: #fafbfc;
+  color: #4f5966;
+  font-size: 12px;
+  font-weight: 650;
+}
+.client-selection-bar .selection-actions { margin-inline-start: auto; }
+.clients-panel .row-actions { justify-content: flex-end; }
 .health-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
