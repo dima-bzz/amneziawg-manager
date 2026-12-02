@@ -35,6 +35,7 @@
 - переиспользование SSH-сеанса для того же пользователя, адреса, порта и ключа;
 - список клиентов, адреса, активность и срок действия;
 - добавление одного или нескольких клиентов;
+- переименование клиента без смены ключей, IP-адреса и срока действия;
 - временные клиенты: `1h`, `12h`, `1d`, `7d`, `30d`, `4w`;
 - установка, продление и снятие срока действия существующих клиентов;
 - опциональный PresharedKey;
@@ -46,6 +47,7 @@
 - создание, скачивание, восстановление и удаление бэкапов;
 - настройка UDP-порта, отдельного IPv4-адреса выхода и запрета доступа к российским IPv4-сетям;
 - проверка сервера, диагностика и вывод команд;
+- отображение адресов входа и выхода VPN из проверки сервера;
 - перезапуск сервиса и восстановление модуля AmneziaWG.
 
 ## Архитектура
@@ -148,7 +150,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 ## Ограничения
 
 - приложение ожидает совместимый `manage_amneziawg.sh` с JSON для `list` и `stats`;
-- часть возможностей зависит от версии скрипта;
+- часть возможностей зависит от версии скрипта; см. [релизы `amneziawg-installer`](https://github.com/bivlked/amneziawg-installer/releases);
 - Windows не поддерживается.
 
 ## Безопасность
@@ -184,8 +186,11 @@ connection settings take effect after a successful connection. Client deletion p
 show the active server and the affected clients.
 
 The app manages clients, traffic statistics, backups, and server diagnostics.
-Some features depend on the management script version. A compatible script with
-JSON output for `list` and `stats` is required.
+It can rename clients without changing their keys, IP address, or expiry, and
+display VPN entry and exit addresses from the server check. Some features depend
+on the management script version; see the
+[`amneziawg-installer` releases](https://github.com/bivlked/amneziawg-installer/releases).
+A compatible script with JSON output for `list` and `stats` is required.
 
 Each SSH command has a 120-second timeout. If a change has an unknown outcome,
 refresh the server state and verify that the previous command has finished before
