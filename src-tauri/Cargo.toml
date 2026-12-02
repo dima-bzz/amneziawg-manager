@@ -1,6 +1,6 @@
 [package]
 name = "amneziawg-manager"
-version = "1.2.1"
+version = "1.2.2"
 description = "Native desktop manager for AmneziaWG servers"
 authors = ["AmneziaWG Manager contributors"]
 edition = "2021"
