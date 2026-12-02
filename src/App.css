@@ -4,6 +4,21 @@ body { margin: 0; min-width: 900px; min-height: 650px; background: #f4f6f8; }
 button, input, select { font: inherit; }
 button { cursor: pointer; }
 .app-shell { display: flex; min-height: 100vh; }
+.app-tooltip {
+  position: fixed;
+  z-index: 20;
+  width: max-content;
+  max-width: min(440px, calc(100vw - 16px));
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: #18202b;
+  color: #fff;
+  box-shadow: 0 4px 14px #151b2340;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
 .sidebar { position: fixed; inset: 0 auto 0 0; width: 230px; display: flex; flex-direction: column; padding: 28px 18px 20px; color: #d7dde5; background: linear-gradient(180deg, #151b23 0%, #10151c 100%); }
 .brand { display: flex; gap: 12px; align-items: center; padding: 0 10px 34px; color: white; }
 .brand-mark { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 11px; font-weight: 800; font-size: 19px; background: linear-gradient(145deg, #6d5ee8, #4a39c5); box-shadow: 0 8px 24px #5141cd55; }
@@ -78,6 +93,33 @@ button[aria-busy="true"] { cursor: default; opacity: .9; }
 }
 .client-selection-bar .selection-actions { margin-inline-start: auto; }
 .clients-panel .row-actions { justify-content: flex-end; }
+.client-edit-control { flex: none; }
+.client-edit-toggle { display: inline-flex; align-items: center; gap: 5px; }
+.client-edit-menu {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 8;
+  display: grid;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid #e1e5e9;
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 6px 20px #151b2326;
+}
+.client-edit-menu button {
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  color: #27313d;
+  background: transparent;
+  text-align: left;
+  white-space: nowrap;
+}
+.client-edit-menu button:enabled:hover { background: #f0f2f4; }
+.clients-panel .status,
+.client-expiry-heading { white-space: nowrap; }
 .health-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));

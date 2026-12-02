@@ -344,6 +344,23 @@ function App() {
   const [savedFile, setSavedFile] = useState<{ name: string; path: string } | null>(null);
   const [writingFile, setWritingFile] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
+  const [tooltip, setTooltip] = useState<{ anchor: HTMLElement; text: string } | null>(null);
+  const [clientEditMenu, setClientEditMenu] = useState<{ client: string; anchor: HTMLButtonElement } | null>(null);
+
+  useEffect(() => {
+    function dismissOverlays() { setTooltip(null); setClientEditMenu(null); }
+    function dismissTooltip(event: KeyboardEvent) { if (event.key === "Escape") setTooltip(null); }
+    window.addEventListener("scroll", dismissOverlays, true);
+    window.addEventListener("resize", dismissOverlays);
+    window.addEventListener("blur", dismissOverlays);
+    window.addEventListener("keydown", dismissTooltip);
+    return () => {
+      window.removeEventListener("scroll", dismissOverlays, true);
+      window.removeEventListener("resize", dismissOverlays);
+      window.removeEventListener("blur", dismissOverlays);
+      window.removeEventListener("keydown", dismissTooltip);
+    };
+  }, []);
 
   useEffect(() => {
     if (isTauri()) {
@@ -444,6 +461,7 @@ function App() {
   const selectedSavedProfile = savedProfiles.find(item => item.id === profileId);
   const preferredProfile = savedProfiles.find(item => item.id === defaultProfileId);
   const isDefaultProfile = preferredProfile?.id === profileId;
+  const defaultProfileAction = isDefaultProfile ? "Снять отметку по умолчанию" : "Сделать профилем по умолчанию";
   const connectionIsSaved = !!selectedSavedProfile && !!draftProfile.identityFile && !draftProfile.privateKey &&
     selectedSavedProfile.identityFile === draftProfile.identityFile &&
     selectedSavedProfile.useSudo === draftProfile.useSudo && selectedSavedProfile.scriptPath === draftProfile.scriptPath;
@@ -1081,7 +1099,50 @@ function App() {
   const meta = pageMeta[page];
   const displayedNotice = pending ? { kind: "busy", text: "Операция выполняется…" } : notice;
 
-  return <div className="app-shell">
+  function showTooltip(target: EventTarget | null) {
+    const anchor = target instanceof Element ? target.closest<HTMLElement>("[data-tooltip]") : null;
+    const text = anchor?.dataset.tooltip;
+    if (!anchor || !text || anchor.matches(":disabled")) {
+      setTooltip(null);
+      return;
+    }
+    setTooltip(current => current?.anchor === anchor && current.text === text ? current : { anchor, text });
+  }
+
+  function positionTooltip(element: HTMLDivElement | null) {
+    if (!element || !tooltip) return;
+    const anchor = tooltip.anchor.getBoundingClientRect();
+    const { width, height } = element.getBoundingClientRect();
+    const inset = 8;
+    const left = anchor.left + (anchor.width - width) / 2;
+    const above = anchor.top - height - inset;
+    const top = above >= inset ? above : anchor.bottom + inset;
+    element.style.left = `${Math.max(inset, Math.min(left, window.innerWidth - width - inset))}px`;
+    element.style.top = `${Math.max(inset, Math.min(top, window.innerHeight - height - inset))}px`;
+  }
+
+  function positionClientEditMenu(element: HTMLDivElement | null) {
+    if (!element || !clientEditMenu) return;
+    const anchor = clientEditMenu.anchor.getBoundingClientRect();
+    const { width, height } = element.getBoundingClientRect();
+    const gap = 6;
+    const below = anchor.bottom + gap;
+    const top = below + height > window.innerHeight - gap ? anchor.top - height - gap : below;
+    element.style.left = `${Math.max(gap, Math.min(anchor.right - width, window.innerWidth - width - gap))}px`;
+    element.style.top = `${Math.max(gap, top)}px`;
+  }
+
+  return <div className="app-shell"
+    onPointerOver={event => { if (event.pointerType === "mouse") showTooltip(event.target); }}
+    onPointerLeave={() => setTooltip(null)}
+    onFocus={event => showTooltip(event.target)}
+    onBlur={() => setTooltip(null)}
+    onPointerDownCapture={event => {
+      if (clientEditMenu && event.target instanceof Element && !event.target.closest(".client-edit-control")) {
+        setClientEditMenu(null);
+      }
+    }}
+    onClickCapture={() => setTooltip(null)}>
     <aside className="sidebar" inert={modalOpen}>
       <div className="brand"><span className="brand-mark">A</span><div><strong>AmneziaWG</strong><small>Manager{appVersion && ` · ${appVersion}`}</small></div></div>
       <nav>
@@ -1091,7 +1152,7 @@ function App() {
         <button className={`nav-item ${page === "module" ? "active" : ""}`} onClick={() => confirmRemote({ action: "repair-module", title: "Восстановить модуль?", message: "Будут проверены заголовки ядра, DKMS и сервис AmneziaWG." })} disabled={mutationDisabled}><span>⚒</span>Восстановить модуль</button>
         <button className={`nav-item ${page === "restart" ? "active" : ""}`} onClick={() => confirmRemote({ action: "restart", title: "Перезапустить сервис?", message: "Текущие VPN-соединения кратковременно прервутся." })} disabled={mutationDisabled}><span>↯</span>Перезапустить сервис</button>
       </nav>
-      <div className="sidebar-bottom"><button className="nav-item" disabled={busy} onClick={() => setShowSettings(true)}><span>⚙</span> Подключение</button><div className={`connection ${connectionDotClass}`} title={failedConnection || undefined}><i />{connecting || failedConnection ? connectionStatus : connected ? profile.host : "Не подключено"}</div></div>
+      <div className="sidebar-bottom"><button className="nav-item" disabled={busy} onClick={() => setShowSettings(true)}><span>⚙</span> Подключение</button><div className={`connection ${connectionDotClass}`} data-tooltip={failedConnection || undefined} tabIndex={failedConnection ? 0 : undefined}><i />{connecting || failedConnection ? connectionStatus : connected ? profile.host : "Не подключено"}</div></div>
     </aside>
 
     <main className="content" inert={modalOpen}>
@@ -1104,7 +1165,7 @@ function App() {
         </div>
       </header>
 
-      {displayedNotice && <div className={`notice ${displayedNotice.kind}`} role="status"><span>{busy ? <i className="spinner" aria-hidden="true" /> : displayedNotice.kind === "success" ? "✓" : "!"}</span><strong>{displayedNotice.text}</strong>{!busy && lastCommand && <small title={lastCommand}>{lastCommand}</small>}</div>}
+      {displayedNotice && <div className={`notice ${displayedNotice.kind}`} role="status"><span>{busy ? <i className="spinner" aria-hidden="true" /> : displayedNotice.kind === "success" ? "✓" : "!"}</span><strong>{displayedNotice.text}</strong>{!busy && lastCommand && <small>{lastCommand}</small>}</div>}
       {recovery && <div className="notice warning recovery-notice" role="alert">
         <span>!</span><strong>Результат команды неизвестен: {recovery.message}. {recovery.checked
           ? "Состояние перечитано. Разрешайте повтор только после того, как убедитесь, что прежняя команда завершилась."
@@ -1143,16 +1204,41 @@ function App() {
             </div>
           </div>}
           <div className="table-wrap"><table>
-            <thead><tr><th></th><th>Имя</th><th>IPv4</th><th>IPv6</th><th>Статус</th><th>Срок действия</th><th></th></tr></thead>
+            <thead><tr><th></th><th>Имя</th><th>IPv4</th><th>IPv6</th><th>Статус</th><th className="client-expiry-heading">Срок действия</th><th></th></tr></thead>
             <tbody>{clients.length ? clients.map(client => <tr key={client.name}>
               <td><input type="checkbox" disabled={clientActionsDisabled} checked={selected.has(client.name)} onChange={() => toggle(client.name)} /></td>
               <td><strong>{client.name}</strong></td><td className="mono">{String(client.ip ?? "—")}</td><td className="mono">{String(client.client_ipv6 ?? client.clientIpv6 ?? "—")}</td>
               <td><span className="status">{String(client.status ?? "Нет данных")}</span></td>
-              <td>{supportsExpiry ? <button className="row-action" disabled={clientActionsDisabled} title="Изменить срок действия" onClick={() => openExpiry(client)}>{expiryText(client)}</button> : expiryText(client)}</td>
+              <td>{supportsExpiry ? <button className="row-action" disabled={clientActionsDisabled} aria-label={`Изменить срок действия: ${expiryText(client)}`} data-tooltip="Изменить срок действия" onClick={() => openExpiry(client)}>{expiryText(client)}</button> : expiryText(client)}</td>
               <td><div className="row-actions">
                 <button className="row-action" disabled={busy || clientsStale} onClick={() => openClientFiles(client.name)}>Файлы</button>
-                <button className="row-action" disabled={clientActionsDisabled} onClick={() => openClientEditor(client.name)}>Изменить</button>
-                {supportsRename && <button className="row-action" disabled={clientActionsDisabled} onClick={() => openRenameEditor(client.name)}>Переименовать</button>}
+                {supportsRename ? <div className="client-edit-control"
+                  onBlur={event => {
+                    if (clientEditMenu?.client === client.name && !event.currentTarget.contains(event.relatedTarget)) setClientEditMenu(null);
+                  }}
+                  onKeyDown={event => {
+                    if (event.key === "Escape" && clientEditMenu?.client === client.name) {
+                      clientEditMenu.anchor.focus({ preventScroll: true });
+                      setClientEditMenu(null);
+                    }
+                  }}>
+                  <button type="button" className="row-action client-edit-toggle" disabled={clientActionsDisabled}
+                    aria-expanded={clientEditMenu?.client === client.name}
+                    aria-controls={clientEditMenu?.client === client.name ? "client-edit-menu" : undefined}
+                    onClick={event => {
+                      const anchor = event.currentTarget;
+                      anchor.focus({ preventScroll: true });
+                      setClientEditMenu(current => current?.anchor === anchor ? null : { client: client.name, anchor });
+                    }}>Изменить
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="m3 6 5 5 5-5" />
+                    </svg>
+                  </button>
+                  {clientEditMenu?.client === client.name && <div id="client-edit-menu" className="client-edit-menu" ref={positionClientEditMenu} role="group" aria-label={`Действия для клиента ${client.name}`} onMouseDown={event => event.preventDefault()}>
+                    <button type="button" disabled={clientActionsDisabled} onClick={() => { setClientEditMenu(null); openClientEditor(client.name); }}>Изменить конфигурацию</button>
+                    <button type="button" disabled={clientActionsDisabled} onClick={() => { setClientEditMenu(null); openRenameEditor(client.name); }}>Переименовать</button>
+                  </div>}
+                </div> : <button className="row-action" disabled={clientActionsDisabled} onClick={() => openClientEditor(client.name)}>Изменить</button>}
               </div></td>
             </tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody>
           </table></div>
@@ -1205,7 +1291,7 @@ function App() {
 
     {showSettings && <div className="modal-backdrop connection-backdrop" inert={!!confirmation}><form className="modal connection-modal" onSubmit={e => { e.preventDefault(); void connect() }}>
       <div className="connection-body">
-        <div className="modal-head"><div><p className="eyebrow">SSH</p><h2>Подключение к серверу<button type="button" className={`default-star ${isDefaultProfile ? "filled" : ""}`} disabled={busy || (!isDefaultProfile && !connectionIsSaved)} title={isDefaultProfile ? "Снять отметку по умолчанию" : "Сделать профилем по умолчанию"} onClick={toggleDefaultProfile}>{isDefaultProfile ? "★" : "☆"}</button></h2></div>{(connected || connecting) && <button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setShowSettings(false)}>×</button>}</div>
+        <div className="modal-head"><div><p className="eyebrow">SSH</p><h2>Подключение к серверу<button type="button" className={`default-star ${isDefaultProfile ? "filled" : ""}`} disabled={busy || (!isDefaultProfile && !connectionIsSaved)} aria-label={defaultProfileAction} data-tooltip={defaultProfileAction} onClick={toggleDefaultProfile}>{isDefaultProfile ? "★" : "☆"}</button></h2></div>{(connected || connecting) && <button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setShowSettings(false)}>×</button>}</div>
         {savedProfiles.length > 0 && <div className="profile-picker"><label>Сохранённый профиль
           <select disabled={busy} value={selectedSavedProfile?.id ?? ""} onChange={e => loadProfile(e.target.value)}>
             <option value="">Выберите сервер</option>
@@ -1327,6 +1413,7 @@ function App() {
       </div>
       <div className="confirm-actions"><button className="secondary" autoFocus onClick={() => setConfirmation(null)}>Отмена</button><button className="danger solid" onClick={executeConfirmation}>Продолжить</button></div>
     </div></div>}
+    {tooltip && <div className="app-tooltip" role="tooltip" ref={positionTooltip}>{tooltip.text}</div>}
   </div>
 }
 
