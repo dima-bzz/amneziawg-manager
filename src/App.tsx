@@ -80,6 +80,10 @@ const clientArtifactTypes = [
 const emptyNetworkStatus: NetworkStatus = { port: null, portError: null, exitIp: null, exitIpOnInterface: null, block: null, blockError: null, output: "" };
 const automaticEndpointText = "Определяется автоматически при создании клиента";
 const unconfiguredExitIpText = "Отдельный адрес выхода не настроен";
+const clientNameHint = "До 63 символов: латинские буквы, цифры, дефис и подчёркивание.";
+const androidClientNameWarning = "AmneziaWG для Android не импортирует файл с именем туннеля длиннее 15 символов.";
+const clientDurationPattern = /^[1-9][0-9]{0,5}[hdw]$/;
+const clientDurationHint = "h — часы, d — дни, w — недели.";
 const networkActions = new Set(["port", "exit-ip", "block-ru"]);
 const clientChangeActions = new Set(["add", "remove", "regen", "modify", "rename", "expiry"]);
 const jsonResultActions = new Set([...clientChangeActions, "backup", "restore", "check", "restart", "repair-module", ...networkActions]);
@@ -94,6 +98,10 @@ const pageMeta: Record<Page, { eyebrow: string; title: string; description: stri
   restart: { eyebrow: "ОБСЛУЖИВАНИЕ", title: "Перезапуск", description: "Результат перезапуска сервиса" },
   network: { eyebrow: "СЕТЬ", title: "Настройки сети", description: "UDP-порт VPN, адрес выхода и правила доступа" },
 };
+
+function isValidClientName(name: string): boolean {
+  return /^[A-Za-z0-9_-]{1,63}$/.test(name) && !name.startsWith("--") && name !== "-h" && name !== "-v";
+}
 
 function expiryText(client: ClientExpiry): string {
   if (client.expires_at_error) return "Срок не читается";
@@ -445,10 +453,11 @@ function App() {
   const recovery = connected ? recoveries[serverAddress(profile)] : undefined;
   const mutationDisabled = busy || !connected || !!recovery;
   const clientActionsDisabled = mutationDisabled || clientsStale;
+  const newClientNames = newNames.split(/[\s,]+/).filter(Boolean);
+  const validAddDuration = expires === "" || clientDurationPattern.test(expires);
+  const canAddClients = !mutationDisabled && validAddDuration && newClientNames.length > 0 && newClientNames.every(isValidClientName);
   const newClientName = renameEditor?.name.trim() ?? "";
-  const validRename = /^[A-Za-z0-9_-]{1,63}$/.test(newClientName) &&
-    !newClientName.startsWith("--") && newClientName !== "-h" && newClientName !== "-v" &&
-    newClientName !== renameEditor?.client;
+  const validRename = isValidClientName(newClientName) && newClientName !== renameEditor?.client;
   const canSubmitRename = renameEditor !== null && renameEditor.profile === profile &&
     supportsRename && !clientActionsDisabled && validRename && clients.some(client => client.name === renameEditor.client);
   const modalOpen = showSettings || showAdd || !!(confirmation || expiryEditor || editClient || renameEditor || clientFiles);
@@ -915,20 +924,19 @@ function App() {
 
   function addClients(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    const names = newNames.split(/[\s,]+/).filter(Boolean);
-    if (!names.length) return;
+    if (!canAddClients) return;
     const pskOverride = serverVersions && usePresharedKey !== hasDefaultPresharedKey
       ? (usePresharedKey ? "enabled" : "disabled")
       : null;
     return perform("add", async () => {
       const result = await runClientOperation({
-        action: "add", clientNames: names, expires: expires || null, psk: pskOverride,
+        action: "add", clientNames: newClientNames, expires: expires || null, psk: pskOverride,
         allowedIps: supportsAddRoutes ? allowedIps.trim() || null : null,
       });
       if (result?.success || result?.report?.results.length) {
         const created = new Set(result.report?.results.filter(row => row.status === "created").map(row => row.name));
         setShowAdd(false);
-        setNewNames(result.success ? "" : names.filter(name => !created.has(name)).join(" "));
+        setNewNames(result.success ? "" : newClientNames.filter(name => !created.has(name)).join(" "));
         if (result.success) setAllowedIps("");
       }
     });
@@ -1317,10 +1325,14 @@ function App() {
       </div>
     </form></div>}
 
-    {showAdd && <div className="modal-backdrop"><form className="modal small" onSubmit={addClients}>
+    {showAdd && <div className="modal-backdrop"><form className="modal small client-name-modal" onSubmit={addClients}>
       <div className="modal-head"><h2>Добавить клиентов</h2><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setShowAdd(false)}>×</button></div>
-      <label>Имена<input autoFocus required disabled={busy} placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">Разделяйте пробелом или запятой</span></label>
-      <label>Срок действия<select disabled={busy} value={expires} onChange={e => setExpires(e.target.value)}><option value="">Без срока</option><option value="1h">1 час</option><option value="12h">12 часов</option><option value="1d">1 день</option><option value="7d">7 дней</option><option value="30d">30 дней</option><option value="4w">4 недели</option></select></label>
+      <label>Имена<input autoFocus required disabled={busy} placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">{clientNameHint} Разделяйте имена пробелом или запятой.</span></label>
+      {newClientNames.some(name => name.length > 15) && <p className="modal-note">{androidClientNameWarning}</p>}
+      <label>Срок действия
+        <input disabled={busy} pattern={clientDurationPattern.source} placeholder="Например, 7d" value={expires} onChange={event => setExpires(event.target.value)} aria-invalid={!validAddDuration || undefined} />
+        <span className="hint">Пустое поле — без срока. {clientDurationHint}</span>
+      </label>
       {supportsAddRoutes && <label>Маршруты (AllowedIPs)<input disabled={busy} value={allowedIps} onChange={e => setAllowedIps(e.target.value)} placeholder="192.0.2.0/24, 2001:db8::/32" /><span className="hint">Оставь пустым, чтобы использовать глобальные маршруты сервера.</span></label>}
       <label className="check">
         <input type="checkbox" checked={usePresharedKey} disabled={busy || !serverVersions} onChange={e => setPsk(e.target.checked)} /> PresharedKey
@@ -1328,7 +1340,7 @@ function App() {
       {!serverVersions && <p className="hint">Версия скрипта не определена. Применится настройка сервера.</p>}
       {hasDefaultPresharedKey && usePresharedKey && <p className="hint">Применится настройка сервера. Обычно PresharedKey включён.</p>}
       {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
-      <ActionButton className="primary full" disabled={busy} pending={isPending("add")} during="Добавляем…">Добавить</ActionButton>
+      <ActionButton className="primary full" disabled={!canAddClients} pending={isPending("add")} during="Добавляем…">Добавить</ActionButton>
     </form></div>}
 
     {expiryEditor && <div className="modal-backdrop"><form className="modal small" onSubmit={saveExpiry}>
@@ -1337,7 +1349,7 @@ function App() {
       <label>Действие<select disabled={busy} value={expiryEditor.action} onChange={e => setExpiryEditor({ ...expiryEditor, action: e.target.value as ExpiryAction })}>
         <option value="set">Задать срок от текущего момента</option><option value="extend" disabled={!canExtendExpiry}>Продлить</option><option value="clear">Снять ограничение по сроку</option>
       </select></label>
-      {expiryEditor.action !== "clear" && <label>Длительность<input disabled={busy} required pattern="[1-9][0-9]{0,5}[hdw]" placeholder="Например, 7d" value={expiryEditor.duration} onChange={e => setExpiryEditor({ ...expiryEditor, duration: e.target.value })} /><span className="hint">h — часы, d — дни, w — недели.</span></label>}
+      {expiryEditor.action !== "clear" && <label>Длительность<input disabled={busy} required pattern={clientDurationPattern.source} placeholder="Например, 7d" value={expiryEditor.duration} onChange={e => setExpiryEditor({ ...expiryEditor, duration: e.target.value })} /><span className="hint">{clientDurationHint}</span></label>}
       <p className="hint">Ключи и конфиг клиента останутся прежними.</p>
       {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
       <ActionButton className="primary full" disabled={busy} pending={isPending("expiry")} during="Сохраняем…">Сохранить</ActionButton>
@@ -1352,7 +1364,7 @@ function App() {
       <ActionButton className="primary full" disabled={busy} pending={isPending("modify")} during="Сохраняем…">Сохранить</ActionButton>
     </form></div>}
 
-    {renameEditor && <div className="modal-backdrop"><form className="modal small rename-modal" onSubmit={renameClient} role="dialog" aria-modal="true" aria-labelledby="rename-title">
+    {renameEditor && <div className="modal-backdrop"><form className="modal small client-name-modal" onSubmit={renameClient} role="dialog" aria-modal="true" aria-labelledby="rename-title">
       <div className="modal-head">
         <div><p className="eyebrow">{renameEditor.client}</p><h2 id="rename-title">Переименовать клиента</h2></div>
         <button type="button" className="icon-button" aria-label="Закрыть" disabled={busy} onClick={() => setRenameEditor(null)}>×</button>
@@ -1360,9 +1372,9 @@ function App() {
       <p className="modal-note">SSH: {renameEditor.profile.user}@{renameEditor.profile.host}:{renameEditor.profile.port}</p>
       <label>Новое имя
         <input autoFocus required disabled={busy} value={renameEditor.name} onChange={event => setRenameEditor({ ...renameEditor, name: event.target.value })} />
-        <span className="hint">Имя должно отличаться от текущего. До 63 символов: латинские буквы, цифры, дефис и подчёркивание.</span>
+        <span className="hint">Имя должно отличаться от текущего. {clientNameHint}</span>
       </label>
-      {newClientName.length > 15 && <p className="modal-note">AmneziaWG для Android не импортирует файл с именем туннеля длиннее 15 символов.</p>}
+      {newClientName.length > 15 && <p className="modal-note">{androidClientNameWarning}</p>}
       <p className="modal-note">Ключи, IP и подключение сохранятся. Название уже импортированного туннеля на устройстве не изменится.</p>
       {!busy && notice?.kind === "error" && <p className="inline-error" role="alert">{notice.text}</p>}
       <ActionButton className="primary full" disabled={!canSubmitRename} pending={isPending("rename")} during="Переименовываем…">Переименовать</ActionButton>
