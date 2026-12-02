@@ -937,7 +937,10 @@ function App() {
         const created = new Set(result.report?.results.filter(row => row.status === "created").map(row => row.name));
         setShowAdd(false);
         setNewNames(result.success ? "" : newClientNames.filter(name => !created.has(name)).join(" "));
-        if (result.success) setAllowedIps("");
+        if (result.success) {
+          setExpires("");
+          setAllowedIps("");
+        }
       }
     });
   }
