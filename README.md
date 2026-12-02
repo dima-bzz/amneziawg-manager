@@ -19,14 +19,18 @@
 доступны универсальный DMG для macOS (Intel и Apple Silicon) и пакеты DEB, RPM
 и AppImage для Linux x64 и ARM64.
 
-| Платформа | Архитектура | Пакеты |
-| --- | --- | --- |
-| macOS | Intel и Apple Silicon | `.dmg` |
-| Linux | x64 (`x86_64`, `amd64`) | `.deb`, `.rpm`, `.AppImage` |
-| Linux | ARM64 (`aarch64`, `arm64`) | `.deb`, `.rpm`, `.AppImage` |
+| Платформа | Минимальная версия | Архитектура | Пакеты |
+| --- | --- | --- | --- |
+| macOS | 11 Big Sur с системным WebKit уровня Safari 16 или новее | Intel и Apple Silicon | `.dmg` |
+| Ubuntu | 22.04 LTS | x64 (`x86_64`, `amd64`) и ARM64 (`aarch64`, `arm64`) | `.deb`, `.AppImage` |
+| Другие дистрибутивы Linux | Зависит от системных библиотек | x64 и ARM64 | `.deb`, `.rpm` или `.AppImage` в зависимости от дистрибутива |
 
-На Linux нужен OpenSSH-клиент (`/usr/bin/ssh`). Сборки macOS подписаны ad hoc,
-без подписи Apple Developer ID и нотариализации.
+- **macOS:** установите обновления системы, включая Safari, через «Обновление ПО».
+  Минимальная версия указана по требованиям WebKit; запуск на ней не проверялся.
+  Сборки подписаны ad hoc, без подписи Apple Developer ID и нотариализации.
+- **Linux:** пакеты собираются на Ubuntu 22.04 LTS. Нужен OpenSSH-клиент
+  (`/usr/bin/ssh`), для DEB и RPM — системный WebKitGTK 4.1. Для запуска AppImage
+  может понадобиться FUSE 2 (`libfuse2` на Ubuntu 22.04).
 
 ## Возможности
 
@@ -175,8 +179,21 @@ database, Docker container, or additional open port is required.
 [GitHub Releases](https://github.com/dima-bzz/amneziawg-manager/releases) provides
 a universal macOS DMG (Intel and Apple Silicon) and DEB, RPM, and AppImage packages
 for both Linux x64 and Linux ARM64.
-Linux requires OpenSSH (`/usr/bin/ssh`). macOS builds are
-ad-hoc signed and are not notarized. Windows is not supported.
+
+| Platform | Minimum version | Architecture | Packages |
+| --- | --- | --- | --- |
+| macOS | 11 Big Sur with Safari 16-era system WebKit or newer | Intel and Apple Silicon | `.dmg` |
+| Ubuntu | 22.04 LTS | x64 (`x86_64`, `amd64`) and ARM64 (`aarch64`, `arm64`) | `.deb`, `.AppImage` |
+| Other Linux distributions | Depends on system libraries | x64 and ARM64 | `.deb`, `.rpm`, or `.AppImage`, depending on the distribution |
+
+- **macOS:** install system updates, including Safari, through Software Update.
+  The minimum version is based on WebKit requirements; running the app on that
+  version has not been tested. Builds are ad-hoc signed and are not notarized.
+- **Linux:** packages are built on Ubuntu 22.04 LTS. OpenSSH (`/usr/bin/ssh`) is
+  required, and DEB and RPM packages require system WebKitGTK 4.1. Running the
+  AppImage may require FUSE 2 (`libfuse2` on Ubuntu 22.04).
+
+Windows is not supported.
 
 On launch, the app automatically connects to the only saved profile with an SSH
 key file, even if it is not set as the default. If several profiles are saved, only
