@@ -28,6 +28,7 @@ type ManageReport = {
   expires_at: number | null;
   expires_at_error: string | null;
   network: NetworkReport | null;
+  rename?: { old: string; new: string };
 };
 type Result = { success: boolean; exitCode: number; stdout: string; stderr: string; displayCommand: string; report: ManageReport | null; health: ServerHealth | null };
 type ServerVersions = { script_version: string; common_version: string | null };
@@ -56,7 +57,7 @@ type RemoteConfirmation = ConfirmationCopy & (
 type Confirmation = (RemoteConfirmation & { profile: Profile })
   | (ConfirmationCopy & { action: "delete-profile"; id: string });
 type Recovery = { scope: "clients" | "backups" | "restore" | "network" | "check"; message: string; checked: boolean };
-type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "recover" | "add" | "modify" | "expiry-read" | "expiry" | "regen-selected" | "backup" | "client-files" | "download-backup" | "copy-file" | "save-file" | "block-ru-update";
+type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "recover" | "add" | "modify" | "rename" | "expiry-read" | "expiry" | "regen-selected" | "backup" | "client-files" | "download-backup" | "copy-file" | "save-file" | "block-ru-update";
 type StatRow = ClientStatus & { name: string; ip?: string; rx: number; tx: number; last_handshake?: number };
 type Backup = { name: string; path: string; size: number; modifiedAt: number };
 type RemoteFile = { name: string; mimeType: string; base64: string };
@@ -80,8 +81,8 @@ const emptyNetworkStatus: NetworkStatus = { port: null, portError: null, exitIp:
 const automaticEndpointText = "Определяется автоматически при создании клиента";
 const unconfiguredExitIpText = "Отдельный адрес выхода не настроен";
 const networkActions = new Set(["port", "exit-ip", "block-ru"]);
-const clientChangeActions = new Set(["add", "remove", "regen", "modify", "expiry"]);
-const jsonResultActions = new Set(["add", "remove", "regen", "modify", "backup", "restore", "check", "restart", "repair-module", "expiry", ...networkActions]);
+const clientChangeActions = new Set(["add", "remove", "regen", "modify", "rename", "expiry"]);
+const jsonResultActions = new Set([...clientChangeActions, "backup", "restore", "check", "restart", "repair-module", ...networkActions]);
 const pageMeta: Record<Page, { eyebrow: string; title: string; description: string }> = {
   overview: { eyebrow: "СЕРВЕР AMNEZIAWG", title: "Управление VPN", description: "Состояние сервера и клиенты" },
   clients: { eyebrow: "УПРАВЛЕНИЕ ДОСТУПОМ", title: "Клиенты", description: "Устройства с доступом к VPN" },
@@ -169,6 +170,8 @@ function describeOperation(result: Result, expectsJson: boolean): string {
   if (network?.command === "exit-ip" && result.success) {
     return network.exit_ip ? `Адрес выхода: ${network.exit_ip}.` : "Отдельный адрес выхода выключен.";
   }
+  const rename = result.report?.rename;
+  if (result.success && rename) return `Клиент переименован: ${rename.old} → ${rename.new}`;
   if (result.success) return "Операция успешно выполнена";
   const report = result.report;
   const messages = [report?.error || (expectsJson && !report
@@ -326,6 +329,7 @@ function App() {
   const [networkStatus, setNetworkStatus] = useState<NetworkStatus>(emptyNetworkStatus);
   const [psk, setPsk] = useState<boolean | null>(null);
   const [editClient, setEditClient] = useState<string | null>(null);
+  const [renameEditor, setRenameEditor] = useState<{ profile: Profile; client: string; name: string } | null>(null);
   const [editParameter, setEditParameter] = useState("DNS");
   const [editValue, setEditValue] = useState("");
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
@@ -414,6 +418,7 @@ function App() {
   const hasDefaultPresharedKey = supportsVersion(serverVersions, 6, 3);
   const usePresharedKey = psk ?? hasDefaultPresharedKey;
   const supportsExpiry = supportsVersion(serverVersions, 6, 4);
+  const supportsRename = supportsVersion(serverVersions, 6, 5);
   const supportsAddRoutes = supportsVersion(serverVersions, 5, 32);
   const supportsRouteReset = supportsVersion(serverVersions, 5, 19, 1);
   const supportsNetwork = supportsVersion(serverVersions, 6, 3);
@@ -423,7 +428,13 @@ function App() {
   const recovery = connected ? recoveries[serverAddress(profile)] : undefined;
   const mutationDisabled = busy || !connected || !!recovery;
   const clientActionsDisabled = mutationDisabled || clientsStale;
-  const modalOpen = showSettings || showAdd || !!(confirmation || expiryEditor || editClient || clientFiles);
+  const newClientName = renameEditor?.name.trim() ?? "";
+  const validRename = /^[A-Za-z0-9_-]{1,63}$/.test(newClientName) &&
+    !newClientName.startsWith("--") && newClientName !== "-h" && newClientName !== "-v" &&
+    newClientName !== renameEditor?.client;
+  const canSubmitRename = renameEditor !== null && renameEditor.profile === profile &&
+    supportsRename && !clientActionsDisabled && validRename && clients.some(client => client.name === renameEditor.client);
+  const modalOpen = showSettings || showAdd || !!(confirmation || expiryEditor || editClient || renameEditor || clientFiles);
   const filesBusy = pending?.action === "client-files";
   const qrFiles = clientFiles?.artifacts.flatMap(({ image, label, result }) =>
     image && result.status === "fulfilled" ? [{ label, file: result.value.file }] : []
@@ -472,6 +483,7 @@ function App() {
     if (scope === "check" || scope === "restore") setServerHealth(null);
     setShowAdd(false);
     setEditClient(null);
+    setRenameEditor(null);
     setExpiryEditor(null);
   }
 
@@ -492,7 +504,13 @@ function App() {
       if (scope && (received.exitCode === 255 || received.exitCode === -1)) {
         throw `SSH_CONNECTION_LOST: ${received.stderr.trim() || "Не получен статус команды на сервере"}`;
       }
-      if (scope && json && (!received.report || (scope === "network" && received.report.ok && !received.report.network))) {
+      const report = received.report;
+      const rename = report?.rename;
+      const incompleteReport = report?.ok && (
+        (scope === "network" && !report.network) ||
+        (request.action === "rename" && (!received.success || !rename || rename.old !== request.client || rename.new !== request.newName))
+      );
+      if (scope && json && (!report || incompleteReport)) {
         setLastCommand(received.displayCommand);
         throw "MANAGE_REPORT_UNKNOWN: сервер не вернул полный отчёт об операции";
       }
@@ -1036,6 +1054,21 @@ function App() {
     setEditClient(client);
   }
 
+  function openRenameEditor(client: string) {
+    setNotice(null);
+    setRenameEditor({ profile, client, name: "" });
+  }
+
+  function renameClient(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!renameEditor || !canSubmitRename) return;
+    const { client, profile: targetProfile } = renameEditor;
+    return perform("rename", async () => {
+      const result = await runClientOperation({ action: "rename", client, newName: newClientName }, targetProfile);
+      if (result?.success) setRenameEditor(null);
+    });
+  }
+
   function modifyClient(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault(); if (!editClient) return;
     return perform("modify", async () => {
@@ -1113,7 +1146,11 @@ function App() {
               <td><strong>{client.name}</strong></td><td className="mono">{String(client.ip ?? "—")}</td><td className="mono">{String(client.client_ipv6 ?? client.clientIpv6 ?? "—")}</td>
               <td><span className="status">{String(client.status ?? "Нет данных")}</span></td>
               <td>{supportsExpiry ? <button className="row-action" disabled={clientActionsDisabled} title="Изменить срок действия" onClick={() => openExpiry(client)}>{expiryText(client)}</button> : expiryText(client)}</td>
-              <td><div className="row-actions"><button className="row-action" disabled={busy || clientsStale} onClick={() => openClientFiles(client.name)}>Файлы</button><button className="row-action" disabled={clientActionsDisabled} onClick={() => openClientEditor(client.name)}>Изменить</button></div></td>
+              <td><div className="row-actions">
+                <button className="row-action" disabled={busy || clientsStale} onClick={() => openClientFiles(client.name)}>Файлы</button>
+                <button className="row-action" disabled={clientActionsDisabled} onClick={() => openClientEditor(client.name)}>Изменить</button>
+                {supportsRename && <button className="row-action" disabled={clientActionsDisabled} onClick={() => openRenameEditor(client.name)}>Переименовать</button>}
+              </div></td>
             </tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody>
           </table></div>
         </section>
@@ -1224,6 +1261,22 @@ function App() {
       <p className="modal-note">После изменения скрипт автоматически обновит QR-код и vpn:// URI.</p>
       {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
       <ActionButton className="primary full" disabled={busy} pending={isPending("modify")} during="Сохраняем…">Сохранить</ActionButton>
+    </form></div>}
+
+    {renameEditor && <div className="modal-backdrop"><form className="modal small rename-modal" onSubmit={renameClient} role="dialog" aria-modal="true" aria-labelledby="rename-title">
+      <div className="modal-head">
+        <div><p className="eyebrow">{renameEditor.client}</p><h2 id="rename-title">Переименовать клиента</h2></div>
+        <button type="button" className="icon-button" aria-label="Закрыть" disabled={busy} onClick={() => setRenameEditor(null)}>×</button>
+      </div>
+      <p className="modal-note">SSH: {renameEditor.profile.user}@{renameEditor.profile.host}:{renameEditor.profile.port}</p>
+      <label>Новое имя
+        <input autoFocus required disabled={busy} value={renameEditor.name} onChange={event => setRenameEditor({ ...renameEditor, name: event.target.value })} />
+        <span className="hint">Имя должно отличаться от текущего. До 63 символов: латинские буквы, цифры, дефис и подчёркивание.</span>
+      </label>
+      {newClientName.length > 15 && <p className="modal-note">AmneziaWG для Android не импортирует файл с именем туннеля длиннее 15 символов.</p>}
+      <p className="modal-note">Ключи, IP и подключение сохранятся. Название уже импортированного туннеля на устройстве не изменится.</p>
+      {!busy && notice?.kind === "error" && <p className="inline-error" role="alert">{notice.text}</p>}
+      <ActionButton className="primary full" disabled={!canSubmitRename} pending={isPending("rename")} during="Переименовываем…">Переименовать</ActionButton>
     </form></div>}
 
     {clientFiles && <div className="modal-backdrop"><div className="modal files-modal">

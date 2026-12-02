@@ -123,6 +123,7 @@ struct ManageRequest {
     json: Option<bool>,
     client_names: Option<Vec<String>>,
     client: Option<String>,
+    new_name: Option<String>,
     parameter: Option<String>,
     value: Option<String>,
     expires: Option<String>,
@@ -190,6 +191,14 @@ struct ManageReport {
     expires_at_error: Option<String>,
     #[serde(skip_deserializing)]
     network: Option<NetworkReport>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    rename: Option<RenameReport>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RenameReport {
+    old: String,
+    new: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -513,6 +522,7 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
                 | "remove"
                 | "regen"
                 | "modify"
+                | "rename"
                 | "backup"
                 | "restore"
                 | "check"
@@ -648,6 +658,16 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
                 BlockRuAction::Update => "update",
             };
             args.extend(["block-ru".into(), action.into()]);
+        }
+        "rename" => {
+            let client = request.client.as_deref().ok_or("Не указан клиент")?;
+            let new_name = request.new_name.as_deref().ok_or("Не указано новое имя")?;
+            validate_manage_client(client)?;
+            validate_manage_client(new_name)?;
+            if client == new_name {
+                return Err("Новое имя совпадает с текущим".into());
+            }
+            args.extend(["rename".into(), client.into(), new_name.into()]);
         }
         "modify" => {
             let client = request.client.as_deref().ok_or("Не указан клиент")?;
@@ -833,6 +853,9 @@ fn parse_manage_report(action: &str, stdout: &str) -> Option<ManageReport> {
     }
     if matches!(action, "port" | "exit-ip" | "block-ru") {
         report.network = serde_json::from_str(stdout).ok();
+    }
+    if action == "rename" && report.ok {
+        report.rename = Some(serde_json::from_str(stdout).ok()?);
     }
     Some(report)
 }
@@ -1166,6 +1189,7 @@ mod tests {
             json: None,
             client_names: None,
             client: None,
+            new_name: None,
             parameter: None,
             value: None,
             expires: None,
@@ -1223,6 +1247,66 @@ mod tests {
         assert_eq!(
             build_manage_args(&input).unwrap(),
             ["--no-color", "--yes", "--json", "regen"]
+        );
+    }
+
+    #[test]
+    fn builds_rename_arguments_and_rejects_invalid_names() {
+        let mut input = request("rename");
+        input.json = Some(true);
+        assert!(build_manage_args(&input).is_err());
+        input.client = Some("phone".into());
+        assert!(build_manage_args(&input).is_err());
+
+        input.new_name = Some("anna-phone_2".into());
+        assert_eq!(
+            build_manage_args(&input).unwrap(),
+            [
+                "--no-color",
+                "--yes",
+                "--json",
+                "rename",
+                "phone",
+                "anna-phone_2"
+            ]
+        );
+
+        input.new_name = Some("a".repeat(63));
+        assert!(build_manage_args(&input).is_ok());
+        input.new_name = Some("a".repeat(64));
+        assert!(build_manage_args(&input).is_err());
+
+        for invalid in ["", "phone", "new name", "name;id", "--json", "-v", "-h"] {
+            input.new_name = Some(invalid.into());
+            assert!(build_manage_args(&input).is_err(), "accepted {invalid:?}");
+        }
+        input.new_name = Some("new_phone".into());
+        input.client = Some("--help".into());
+        assert!(build_manage_args(&input).is_err());
+    }
+
+    #[test]
+    fn parses_rename_success_and_server_errors_separately() {
+        let success = parse_manage_report(
+            "rename",
+            r#"{"command":"rename","ok":true,"old":"phone","new":"anna-phone","conf":null,"qr":null,"vpnuri":null,"expires_at":null,"expires_at_error":null}"#,
+        )
+        .unwrap();
+        let rename = success.rename.unwrap();
+        assert_eq!(rename.old, "phone");
+        assert_eq!(rename.new, "anna-phone");
+
+        let conflict = parse_manage_report(
+            "rename",
+            r#"{"command":"rename","ok":false,"error":"name already in use","rc":1}"#,
+        )
+        .unwrap();
+        assert!(!conflict.ok);
+        assert!(conflict.rename.is_none());
+        assert_eq!(conflict.error.as_deref(), Some("name already in use"));
+        assert!(
+            parse_manage_report("rename", r#"{"command":"rename","ok":true,"old":"phone"}"#)
+                .is_none()
         );
     }
 
