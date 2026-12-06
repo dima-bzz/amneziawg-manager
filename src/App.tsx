@@ -39,6 +39,7 @@ type ServerHealth = {
   module: { loaded: boolean; version: string | null };
   clients: { total: number };
   firewall: { ufw_active: boolean; port_allowed: boolean };
+  block_ru?: { enabled: boolean; in_force: boolean; networks: number; leftover: boolean };
   protocol: string | null;
   protocol_error: string | null;
   versions: ServerVersions | null;
@@ -227,7 +228,7 @@ function ActionButton({ pending, during, disabled, children, ...props }: ButtonH
 }
 
 function ServerHealthDetails({ health, versions }: { health: ServerHealth; versions: ServerVersions | null }) {
-  const { service, port, module, firewall } = health;
+  const { service, port, module, firewall, block_ru: block } = health;
   const portSource = port.source === "listen_port" ? "ListenPort" : port.source === "init" ? "awgsetup_cfg.init" : null;
   const info = [
     ["SSH", "Доступен"],
@@ -245,10 +246,15 @@ function ServerHealthDetails({ health, versions }: { health: ServerHealth; versi
   ];
   if (health.endpoint !== undefined) info.push(["Адрес входа", health.endpoint ?? automaticEndpointText]);
   if (health.exit_ip !== undefined) info.push(["Адрес выхода", health.exit_ip ?? unconfiguredExitIpText]);
+  if (block) {
+    const status = block.in_force ? "Действует" : block.enabled ? "Включён, но не действует" : "Выключен";
+    info.push(["Запрет российских сетей", `${status} · Сетей в наборе: ${block.networks}`]);
+  }
   return <>
     <dl className="health-grid">{info.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
     {port.init_mismatch && <p className="health-warning">Настройка порта в awgsetup_cfg.init отсутствует или не совпадает с ListenPort.</p>}
     {health.exit_ip_on_interface === false && <p className="health-warning">Настроенный адрес выхода отсутствует на сетевых интерфейсах сервера.</p>}
+    {block?.leftover && <p className="health-warning">Запрет настроен как выключенный, но на сервере осталось правило или набор сетей.</p>}
   </>;
 }
 

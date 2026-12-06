@@ -249,6 +249,8 @@ struct ServerHealth {
     module: ModuleHealth,
     clients: ClientHealth,
     firewall: FirewallHealth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_ru: Option<BlockRuHealth>,
     protocol: Option<String>,
     protocol_error: Option<String>,
     #[serde(skip_deserializing)]
@@ -320,6 +322,14 @@ struct ClientHealth {
 struct FirewallHealth {
     ufw_active: bool,
     port_allowed: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct BlockRuHealth {
+    enabled: bool,
+    in_force: bool,
+    networks: u32,
+    leftover: bool,
 }
 
 impl ServerVersions {
