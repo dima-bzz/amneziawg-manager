@@ -949,6 +949,7 @@ fn read_client_file(
     profile: SshProfile,
     client: String,
     file_type: String,
+    dir: Option<String>,
 ) -> Result<RemoteFile, String> {
     validate_client(&client)?;
     let (extension, mime_type) = match file_type.as_str() {
@@ -959,8 +960,20 @@ fn read_client_file(
         _ => return Err("Этот тип файла не разрешён".into()),
     };
     let file_name = format!("{client}.{extension}");
-    let path = format!("{DEFAULT_AWG_DIR}/{file_name}");
-    read_remote_file(&profile, &path, &file_name, mime_type)
+    let dir = dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or(DEFAULT_AWG_DIR);
+    let directory = Path::new(dir);
+    let valid_directory = directory.strip_prefix(DEFAULT_AWG_DIR).is_ok_and(|relative| {
+        relative.components().all(|component| matches!(component, std::path::Component::Normal(_)))
+    });
+    if !valid_directory || dir.contains(['\n', '\r', '\0']) {
+        return Err("Недопустимый каталог файлов клиента".into());
+    }
+    let path = directory.join(&file_name);
+    read_remote_file(&profile, &path.to_string_lossy(), &file_name, mime_type)
 }
 
 #[tauri::command(async)]

@@ -8,7 +8,7 @@ import "./App.css";
 type Profile = { host: string; port: number; user: string; identityFile: string; privateKey: string; useSudo: boolean; scriptPath: string };
 type ClientStatus = { status?: string; status_code?: string };
 type ClientExpiry = { expires_at?: number | null; expires_at_error?: string | null; expiry_display?: string };
-type Client = ClientStatus & ClientExpiry & { name: string; ip?: string; client_ipv6?: string; clientIpv6?: string };
+type Client = ClientStatus & ClientExpiry & { name: string; ip?: string; client_ipv6?: string; clientIpv6?: string; dir?: string | null };
 type ExpiryAction = "set" | "extend" | "clear";
 type ExpiryEditor = { client: string; current: ClientExpiry; action: ExpiryAction; duration: string };
 type ClientOperationResult = { name: string; status: string };
@@ -870,13 +870,13 @@ function App() {
     });
   }
 
-  function openClientFiles(client: string) {
+  function openClientFiles({ name: client, dir }: Client) {
     return perform("client-files", async () => {
       setCopiedFile(null);
       setSavedFile(null);
       setClientFiles({ client, artifacts: [] });
       const results = await Promise.allSettled(clientArtifactTypes.map(async ({ kind, image }) => {
-        const file = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: kind });
+        const file = await invoke<RemoteFile>("read_client_file", { profile, client, fileType: kind, dir });
         return { file, text: image ? "" : decodeText(file.base64) };
       }));
       const artifacts = clientArtifactTypes.map((file, index) => ({ ...file, result: results[index] }));
@@ -1222,7 +1222,7 @@ function App() {
               <td><span className="status">{String(client.status ?? "Нет данных")}</span></td>
               <td>{supportsExpiry ? <button className="row-action" disabled={clientActionsDisabled} aria-label={`Изменить срок действия: ${expiryText(client)}`} data-tooltip="Изменить срок действия" onClick={() => openExpiry(client)}>{expiryText(client)}</button> : expiryText(client)}</td>
               <td><div className="row-actions">
-                <button className="row-action" disabled={busy || clientsStale} onClick={() => openClientFiles(client.name)}>Файлы</button>
+                <button className="row-action" disabled={busy || clientsStale} onClick={() => openClientFiles(client)}>Файлы</button>
                 {supportsRename ? <div className="client-edit-control"
                   onBlur={event => {
                     if (clientEditMenu?.client === client.name && !event.currentTarget.contains(event.relatedTarget)) setClientEditMenu(null);
