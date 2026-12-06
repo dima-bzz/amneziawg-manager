@@ -223,6 +223,8 @@ enum NetworkReport {
         rule: bool,
         rule_first: bool,
         networks: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        leftover: Option<bool>,
         changed: bool,
     },
 }

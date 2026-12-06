@@ -132,6 +132,7 @@ button[aria-busy="true"] { cursor: default; opacity: .9; }
 .panel .health-warning { margin: 0 20px 16px; padding: 10px 12px; border-radius: 8px; color: #8a561b; background: #fff5e4; }
 .health-details > summary { padding: 14px 20px; border-top: 1px solid #edf0f2; cursor: pointer; font-size: 12px; }
 .network-panel-body { display: grid; gap: 13px; padding: 17px 20px; }
+.panel .network-panel-body > .health-warning { margin: 0; }
 .network-panel-body p strong { color: #27313d; }
 .network-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 9px; }
 .network-form label { display: grid; gap: 6px; color: #4d5661; font-size: 11px; }

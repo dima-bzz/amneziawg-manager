@@ -12,7 +12,7 @@ type Client = ClientStatus & ClientExpiry & { name: string; ip?: string; client_
 type ExpiryAction = "set" | "extend" | "clear";
 type ExpiryEditor = { client: string; current: ClientExpiry; action: ExpiryAction; duration: string };
 type ClientOperationResult = { name: string; status: string };
-type BlockRuReport = { command: "block-ru"; enabled: boolean; in_force: boolean; active: boolean; rule: boolean; rule_first: boolean; networks: number; changed: boolean };
+type BlockRuReport = { command: "block-ru"; enabled: boolean; in_force: boolean; active: boolean; rule: boolean; rule_first: boolean; networks: number; leftover?: boolean; changed: boolean };
 type NetworkReport = BlockRuReport
   | { command: "port"; old: number; new: number; changed: boolean; init_synced: boolean | null; regenerated: number | null; failed: number | null }
   | { command: "exit-ip"; exit_ip: string; changed: boolean };
@@ -294,6 +294,7 @@ function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChang
       <div className="network-panel-body">
         <p>Запрет: <strong>{block ? (block.in_force ? "Действует" : block.enabled ? "Включён, но не действует" : "Выключен") : "Состояние неизвестно"}</strong></p>
         {block && <p>Сетей в списке: {block.networks} · Служба: {block.active ? "активна" : "неактивна"} · Правило: {block.rule ? (block.rule_first ? "в приоритете" : "может быть обойдено предыдущими правилами") : "отсутствует"}</p>}
+        {block?.leftover && <p className="health-warning">Запрет выключен, но на сервере осталось правило или набор сетей.</p>}
         {status.blockError && <p className="inline-error">{status.blockError}</p>}
         <div className="selection-actions">
           <button className="secondary" disabled={busy || !block} onClick={() => onChange({ action: "block-ru", blockRuAction: block?.enabled ? "off" : "on" })}>{block?.enabled ? "Снять запрет" : "Включить запрет"}</button>
