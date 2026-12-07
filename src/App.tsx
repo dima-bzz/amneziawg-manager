@@ -329,10 +329,6 @@ function ServerHealthDetails({ health, versions }: Readonly<{ health: ServerHeal
   </>;
 }
 
-function showModalDialog(dialog: HTMLDialogElement | null) {
-  if (dialog && !dialog.open) dialog.showModal();
-}
-
 function parseClientList(stdout: string): Client[] {
   const parsed = JSON.parse(stdout);
   const clients: Client[] = Array.isArray(parsed) ? parsed : parsed?.clients;
@@ -1495,7 +1491,7 @@ function App() {
 
     {showAdd && <div className="modal-backdrop"><form className="modal small client-name-modal" onSubmit={addClients}>
       <div className="modal-head"><h2>Добавить клиентов</h2><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setShowAdd(false)}>×</button></div>
-      <label>Имена{" "}<input required disabled={busy} placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">{clientNameHint} Разделяйте имена пробелом или запятой.</span></label>
+      <label>Имена{" "}<input autoFocus required disabled={busy} placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">{clientNameHint} Разделяйте имена пробелом или запятой.</span></label>
       {newClientNames.some(name => name.length > 15) && <p className="modal-note">{androidClientNameWarning}</p>}
       <label>Срок действия
         <input disabled={busy} pattern={clientDurationPattern.source} placeholder="Например, 7d" value={expires} onChange={event => setExpires(event.target.value)} aria-invalid={!validAddDuration || undefined} />
@@ -1526,37 +1522,32 @@ function App() {
     {editClient && <div className="modal-backdrop"><form className="modal small" onSubmit={modifyClient}>
       <div className="modal-head"><div><p className="eyebrow">{editClient}</p><h2>Изменить конфигурацию</h2></div><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setEditClient(null)}>×</button></div>
       <label>Параметр<select disabled={busy} value={editParameter} onChange={e => setEditParameter(e.target.value)}><option>DNS</option><option>Endpoint</option><option>AllowedIPs</option><option>PersistentKeepalive</option></select></label>
-      <label>Новое значение{" "}<input disabled={busy} required placeholder={editValuePlaceholders.get(editParameter) ?? "Значение"} value={editValue} onChange={e => setEditValue(e.target.value)} /></label>
+      <label>Новое значение{" "}<input disabled={busy} autoFocus required placeholder={editValuePlaceholders.get(editParameter) ?? "Значение"} value={editValue} onChange={e => setEditValue(e.target.value)} /></label>
       <p className="modal-note">После изменения скрипт автоматически обновит QR-код и vpn:// URI.</p>
       {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
       <ActionButton className="primary full" disabled={busy} pending={isPending("modify")} during="Сохраняем…">Сохранить</ActionButton>
     </form></div>}
 
-    {renameEditor && <dialog ref={showModalDialog} className="modal small" aria-labelledby="rename-title" onCancel={event => {
-      event.preventDefault();
-      if (!busy) setRenameEditor(null);
-    }}><form className="client-name-modal rename-dialog-form" onSubmit={renameClient}>
+    {renameEditor && <div className="modal-backdrop"><form className="modal small client-name-modal" onSubmit={renameClient} role="dialog" aria-modal="true" aria-labelledby="rename-title">
       <div className="modal-head">
         <div><p className="eyebrow">{renameEditor.client}</p><h2 id="rename-title">Переименовать клиента</h2></div>
         <button type="button" className="icon-button" aria-label="Закрыть" disabled={busy} onClick={() => setRenameEditor(null)}>×</button>
       </div>
       <p className="modal-note">SSH: {renameEditor.profile.user}@{renameEditor.profile.host}:{renameEditor.profile.port}</p>
       <label>Новое имя{" "}
-        <input required disabled={busy} value={renameEditor.name} onChange={event => setRenameEditor({ ...renameEditor, name: event.target.value })} />
+        <input autoFocus required disabled={busy} value={renameEditor.name} onChange={event => setRenameEditor({ ...renameEditor, name: event.target.value })} />
         <span className="hint">Имя должно отличаться от текущего. {clientNameHint}</span>
       </label>
       {newClientName.length > 15 && <p className="modal-note">{androidClientNameWarning}</p>}
       <p className="modal-note">Ключи, IP и подключение сохранятся. Название уже импортированного туннеля на устройстве не изменится.</p>
       {!busy && notice?.kind === "error" && <p className="inline-error" role="alert">{notice.text}</p>}
       <ActionButton className="primary full" disabled={!canSubmitRename} pending={isPending("rename")} during="Переименовываем…">Переименовать</ActionButton>
-    </form></dialog>}
+    </form></div>}
 
-    {clientFiles && <dialog ref={showModalDialog} className={`modal ${qrPreview ? "qr-preview-modal" : "files-modal"}`} aria-labelledby="client-files-title" onCancel={event => {
-      event.preventDefault();
-      if (qrPreview) setQrPreview(null);
-      else setClientFiles(null);
+    {clientFiles && <div className="modal-backdrop"><div className={`modal ${qrPreview ? "qr-preview-modal" : "files-modal"}`} role="dialog" aria-modal="true" aria-labelledby="client-files-title" onKeyDown={event => {
+      if (event.key === "Escape" && qrPreview) setQrPreview(null);
     }}>
-      <div className="modal-head"><div><p className="eyebrow">{clientFiles.client}</p><h2 id="client-files-title">{qrPreview?.label ?? "Файлы клиента"}</h2></div><button type="button" className="icon-button" aria-label={qrPreview ? "Вернуться к файлам" : "Закрыть"} onClick={() => qrPreview ? setQrPreview(null) : setClientFiles(null)}>×</button></div>
+      <div className="modal-head"><div><p className="eyebrow">{clientFiles.client}</p><h2 id="client-files-title">{qrPreview?.label ?? "Файлы клиента"}</h2></div><button key={qrPreview ? "close-qr" : "close-files"} type="button" className="icon-button" autoFocus={!!qrPreview} aria-label={qrPreview ? "Вернуться к файлам" : "Закрыть"} onClick={() => qrPreview ? setQrPreview(null) : setClientFiles(null)}>×</button></div>
       {qrPreview && <div className="qr-preview">
         <img src={`data:image/png;base64,${qrPreview.file.base64}`} alt={qrPreview.label} />
         <ActionButton className="secondary" disabled={busy} pending={isPending("save-file", qrPreview.file.name)} during={saveProgress} onClick={() => saveClientFile(qrPreview.file)}>{savedFile?.name === qrPreview.file.name ? "Сохранено" : "Сохранить PNG"}</ActionButton>
@@ -1589,11 +1580,10 @@ function App() {
       )}
       {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
       {savedFile && <div className="saved-file"><span>✓</span><div><strong>Файл сохранён</strong><small>{savedFile.path}</small></div><button className="secondary" disabled={busy} onClick={() => revealItemInDir(savedFile.path)}>Показать в Finder</button></div>}
-    </dialog>}
+    </div></div>}
 
-    {confirmation && <dialog ref={showModalDialog} className="modal small" role="alertdialog" aria-labelledby="confirmation-title" aria-describedby="confirmation-details" onCancel={event => {
-      event.preventDefault();
-      setConfirmation(null);
+    {confirmation && <div className="modal-backdrop"><div className="modal small" role="alertdialog" aria-modal="true" aria-labelledby="confirmation-title" aria-describedby="confirmation-details" onKeyDown={event => {
+      if (event.key === "Escape") setConfirmation(null);
     }}>
       <div className="confirm-icon" aria-hidden="true">!</div>
       <div className="confirm-copy">
@@ -1604,8 +1594,8 @@ function App() {
           {"clientNames" in confirmation && <p className="confirmation-clients">Клиенты: {confirmation.clientNames.join(", ")}</p>}
         </div>
       </div>
-      <div className="confirm-actions"><button type="button" className="secondary" onClick={() => setConfirmation(null)}>Отмена</button><button type="button" className="danger solid" onClick={executeConfirmation}>Продолжить</button></div>
-    </dialog>}
+      <div className="confirm-actions"><button type="button" className="secondary" autoFocus onClick={() => setConfirmation(null)}>Отмена</button><button type="button" className="danger solid" onClick={executeConfirmation}>Продолжить</button></div>
+    </div></div>}
     {tooltip && <div className="app-tooltip" role="tooltip" ref={positionTooltip}>{tooltip.text}</div>}
   </div>
 }
