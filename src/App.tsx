@@ -258,6 +258,13 @@ function ServerHealthDetails({ health, versions }: { health: ServerHealth; versi
   </>;
 }
 
+function ClientFileError({ label, reason }: { label: string; reason: unknown }) {
+  return <details className="inline-error">
+    <summary>{label} — не удалось получить</summary>
+    <pre>{String(reason)}</pre>
+  </details>;
+}
+
 function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChange, onUpdateBlock }: {
   status: NetworkStatus;
   busy: boolean;
@@ -355,6 +362,7 @@ function App() {
   const [defaultProfileId, setDefaultProfileId] = useState<string | null>(null);
   const [profileName, setProfileName] = useState("Мой сервер");
   const [clientFiles, setClientFiles] = useState<{ client: string; artifacts: ClientArtifact[] } | null>(null);
+  const [qrPreview, setQrPreview] = useState<{ label: string; file: RemoteFile } | null>(null);
   const [copiedFile, setCopiedFile] = useState<{ name: string } | null>(null);
   const [savedFile, setSavedFile] = useState<{ name: string; path: string } | null>(null);
   const [writingFile, setWritingFile] = useState(false);
@@ -469,9 +477,6 @@ function App() {
     supportsRename && !clientActionsDisabled && validRename && clients.some(client => client.name === renameEditor.client);
   const modalOpen = showSettings || showAdd || !!(confirmation || expiryEditor || editClient || renameEditor || clientFiles);
   const filesBusy = pending?.action === "client-files";
-  const qrFiles = clientFiles?.artifacts.flatMap(({ image, label, result }) =>
-    image && result.status === "fulfilled" ? [{ label, file: result.value.file }] : []
-  ) ?? [];
   const saveProgress = writingFile ? "Сохраняем…" : "Выбираем место…";
   const profileId = `${draftProfile.user}@${draftProfile.host}:${draftProfile.port}`;
   const selectedSavedProfile = savedProfiles.find(item => item.id === profileId);
@@ -879,6 +884,7 @@ function App() {
 
   function openClientFiles({ name: client, dir }: Client) {
     return perform("client-files", async () => {
+      setQrPreview(null);
       setCopiedFile(null);
       setSavedFile(null);
       setClientFiles({ client, artifacts: [] });
@@ -1390,32 +1396,37 @@ function App() {
       <ActionButton className="primary full" disabled={!canSubmitRename} pending={isPending("rename")} during="Переименовываем…">Переименовать</ActionButton>
     </form></div>}
 
-    {clientFiles && <div className="modal-backdrop"><div className="modal files-modal">
-      <div className="modal-head"><div><p className="eyebrow">{clientFiles.client}</p><h2>Файлы клиента</h2></div><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setClientFiles(null)}>×</button></div>
-      {filesBusy ? <div className="files-loading" role="status"><i className="spinner dark" aria-hidden="true" />Получаем файлы с сервера…</div> : <>
-        {clientFiles.artifacts.some(artifact => artifact.result.status === "fulfilled") &&
-          <div className={`client-files-grid${qrFiles.length ? "" : " without-qr"}`}>
-            {qrFiles.length > 0 && <div className="file-qr-cards">{qrFiles.map(({ label, file }) => <div className="qr-card" key={file.name}>
-              <img src={`data:image/png;base64,${file.base64}`} alt={label} />
-              <strong>{label}</strong>
-              <ActionButton className="secondary" disabled={busy} pending={isPending("save-file", file.name)} during={saveProgress} onClick={() => saveClientFile(file)}>{savedFile?.name === file.name ? "Сохранено" : "Сохранить PNG"}</ActionButton>
-            </div>)}</div>}
-            <div className="file-texts">
-              {clientFiles.artifacts.map(({ kind, label, image, result }) => {
-                if (image || result.status === "rejected") return null;
-                const { file, text } = result.value;
-                return <section key={kind}><div>
-                  <strong>{kind === "conf" ? file.name : label}</strong>
-                  <ActionButton disabled={busy} pending={isPending("copy-file", file.name)} during="Копируем…" onClick={() => copyClientFile(file, text)}>{copiedFile?.name === file.name ? "Скопировано" : "Копировать"}</ActionButton>
-                  <ActionButton disabled={busy} pending={isPending("save-file", file.name)} during={saveProgress} onClick={() => saveClientFile(file)}>{savedFile?.name === file.name ? "Сохранено" : "Сохранить"}</ActionButton>
-                </div><pre>{text}</pre></section>;
-              })}
-            </div>
-          </div>
-        }
-        {clientFiles.artifacts.map(({ kind, label, result }) => result.status === "rejected" &&
-          <details key={kind} className="inline-error"><summary>{label} — не удалось получить</summary><pre>{String(result.reason)}</pre></details>
-        )}
+    {clientFiles && <div className="modal-backdrop"><div className={`modal ${qrPreview ? "qr-preview-modal" : "files-modal"}`} role="dialog" aria-modal="true" aria-labelledby="client-files-title" onKeyDown={event => {
+      if (event.key === "Escape" && qrPreview) setQrPreview(null);
+    }}>
+      <div className="modal-head"><div><p className="eyebrow">{clientFiles.client}</p><h2 id="client-files-title">{qrPreview?.label ?? "Файлы клиента"}</h2></div><button key={qrPreview ? "close-qr" : "close-files"} type="button" className="icon-button" autoFocus={!!qrPreview} aria-label={qrPreview ? "Вернуться к файлам" : "Закрыть"} onClick={() => qrPreview ? setQrPreview(null) : setClientFiles(null)}>×</button></div>
+      {qrPreview ? <div className="qr-preview">
+        <img src={`data:image/png;base64,${qrPreview.file.base64}`} alt={qrPreview.label} />
+        <ActionButton className="secondary" disabled={busy} pending={isPending("save-file", qrPreview.file.name)} during={saveProgress} onClick={() => saveClientFile(qrPreview.file)}>{savedFile?.name === qrPreview.file.name ? "Сохранено" : "Сохранить PNG"}</ActionButton>
+      </div> : filesBusy ? <div className="files-loading" role="status"><i className="spinner dark" aria-hidden="true" />Получаем файлы с сервера…</div> : <>
+        {([["conf", "qr"], ["vpnuri", "vpnqr"]] as const).map(([textKind, qrKind]) => {
+          const textArtifact = clientFiles.artifacts.find(artifact => artifact.kind === textKind);
+          const qrArtifact = clientFiles.artifacts.find(artifact => artifact.kind === qrKind);
+          const config = textArtifact?.result.status === "fulfilled" ? textArtifact.result.value : null;
+          const qr = qrArtifact?.result.status === "fulfilled" ? qrArtifact.result.value.file : null;
+          if (!textArtifact && !qrArtifact) return null;
+
+          return <div className="file-texts" key={textKind}>
+              <section><div>
+                <strong>{textKind === "conf" && config ? config.file.name : textArtifact?.label}</strong>
+                {config && <>
+                  <ActionButton disabled={busy} pending={isPending("copy-file", config.file.name)} during="Копируем…" onClick={() => copyClientFile(config.file, config.text)}>{copiedFile?.name === config.file.name ? "Скопировано" : "Копировать"}</ActionButton>
+                  <ActionButton disabled={busy} pending={isPending("save-file", config.file.name)} during={saveProgress} onClick={() => saveClientFile(config.file)}>{savedFile?.name === config.file.name ? "Сохранено" : "Сохранить"}</ActionButton>
+                </>}
+                {qr && qrArtifact && <button type="button" disabled={busy} onClick={() => setQrPreview({ label: qrArtifact.label, file: qr })}>Показать QR</button>}
+                {qrArtifact?.result.status === "rejected" && <span className="qr-unavailable">QR недоступен</span>}
+              </div>
+              {config && <pre>{config.text}</pre>}
+              {textArtifact?.result.status === "rejected" && <ClientFileError label={textArtifact.label} reason={textArtifact.result.reason} />}
+              {qrArtifact?.result.status === "rejected" && <ClientFileError label={qrArtifact.label} reason={qrArtifact.result.reason} />}
+            </section>
+          </div>;
+        })}
       </>}
       {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
       {savedFile && <div className="saved-file"><span>✓</span><div><strong>Файл сохранён</strong><small>{savedFile.path}</small></div><button className="secondary" disabled={busy} onClick={() => revealItemInDir(savedFile.path)}>Показать в Finder</button></div>}
