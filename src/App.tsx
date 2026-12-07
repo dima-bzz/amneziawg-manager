@@ -628,8 +628,16 @@ function App() {
         const textResult = await invoke<Result>("run_manage", { profile: targetProfile, request: { action: "list-text" } }).catch(() => null);
         if (textResult?.success) {
           for (const line of textResult.stdout.split("\n")) {
-            const match = /^\s*([A-Za-z\d_-]+)\s*\|.*?(?:\[([^\]]+)\])?\s*$/.exec(line);
-            if (match) expiryByName.set(match[1], match[2] ?? "Без срока");
+            const client = /^\s*([A-Za-z\d_-]+)\s*\|/.exec(line);
+            if (!client) continue;
+            const details = line.slice(client[0].length).trimEnd();
+            const end = details.length - 1;
+            const previousBracket = details.lastIndexOf("]", end - 1);
+            const start = details.indexOf("[", previousBracket + 1);
+            const expiry = details.endsWith("]") && start >= 0 && start + 1 < end
+              ? details.slice(start + 1, end)
+              : "Без срока";
+            expiryByName.set(client[1], expiry);
           }
         }
       }
