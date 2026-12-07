@@ -103,3 +103,76 @@ test("changing the VPN port requires confirmation and rereads server state", asy
   await expect.poll(() => requests.filter(request => request.action === "check").length).toBe(2);
   expect(requests).toContainEqual(expect.objectContaining({ action: "port", listenPort: 51830 }));
 });
+
+test("successful rename sends the old and trimmed new names and refreshes the client list", async ({ page }) => {
+  const { requests } = await openManager(page);
+  const row = await openClientRow(page);
+  await row.getByRole("button", { name: "Изменить", exact: true }).click();
+  await row.getByRole("button", { name: "Переименовать" }).click();
+  const dialog = page.getByRole("dialog", { name: "Переименовать клиента" });
+  await dialog.getByRole("textbox", { name: /Новое имя/ }).fill("  tablet  ");
+  await dialog.getByRole("button", { name: "Переименовать" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("cell", { name: "tablet", exact: true })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "phone", exact: true })).toHaveCount(0);
+  expect(requests.slice(-2)).toEqual([
+    expect.objectContaining({ action: "rename", client: "phone", newName: "tablet", json: true }),
+    expect.objectContaining({ action: "list" }),
+  ]);
+});
+
+test("configuration editor sends the changed DNS value and refreshes the client list", async ({ page }) => {
+  const { requests } = await openManager(page);
+  const row = await openClientRow(page);
+  await row.getByRole("button", { name: "Изменить", exact: true }).click();
+  await row.getByRole("button", { name: "Изменить конфигурацию" }).click();
+  const form = page.locator("form.modal").filter({ has: page.getByRole("heading", { name: "Изменить конфигурацию" }) });
+  await expect(form.getByRole("combobox")).toHaveValue("DNS");
+  await form.getByRole("textbox", { name: "Новое значение" }).fill("9.9.9.9");
+  await form.getByRole("button", { name: "Сохранить" }).click();
+  await expect(form).toHaveCount(0);
+  expect(requests.slice(-2)).toEqual([
+    expect.objectContaining({ action: "modify", client: "phone", parameter: "DNS", value: "9.9.9.9" }),
+    expect.objectContaining({ action: "list" }),
+  ]);
+});
+
+test("selected client regeneration sends only selected names and clears the selection", async ({ page }) => {
+  const { requests } = await openManager(page);
+  const row = await openClientRow(page);
+  await row.getByRole("checkbox").check();
+  await expect(page.getByText("Выбрано: 1", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Перевыпустить конфиги" }).click();
+  await expect(page.getByText("Файлы перевыпущены", { exact: true })).toBeVisible();
+  await expect(row.getByRole("checkbox")).not.toBeChecked();
+  expect(requests).toContainEqual(expect.objectContaining({ action: "regen", clientNames: [client.name] }));
+});
+
+test("partially successful add keeps the duration and only the uncreated name", async ({ page }) => {
+  const { requests } = await openManager(page, { partialAdd: true });
+  await openClientRow(page);
+  const add = page.getByRole("button", { name: /Добавить клиента/ });
+  await add.click();
+  const names = page.getByPlaceholder("iphone macbook family");
+  const duration = page.getByPlaceholder("Например, 7d");
+  await names.fill("tablet, laptop");
+  await duration.fill("5h");
+  await page.getByRole("button", { name: "Добавить", exact: true }).click();
+  await expect(names).toHaveCount(0);
+  await expect(page.getByRole("row").filter({ hasText: "tablet" }).filter({ has: page.getByRole("button", { name: "Файлы" }) })).toBeVisible();
+  await add.click();
+  await expect(names).toHaveValue("laptop");
+  await expect(duration).toHaveValue("5h");
+  expect(requests).toContainEqual(expect.objectContaining({ action: "add", clientNames: ["tablet", "laptop"], expires: "5h" }));
+});
+
+test("block-ru update warns when no new list arrives and keeps the active status", async ({ page }) => {
+  const { requests } = await openManager(page, { blockEnabled: true });
+  await page.getByRole("button", { name: /Настройки сети$/ }).first().click();
+  await expect(page.getByText("Действует", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Обновить список сетей" }).click();
+  await expect(page.getByText(/Свежий список не получен/)).toBeVisible();
+  await expect(page.getByText("Действует", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Сетей в списке: 123.*Правило: в приоритете/)).toBeVisible();
+  expect(requests).toContainEqual(expect.objectContaining({ action: "block-ru", blockRuAction: "update", json: true }));
+});

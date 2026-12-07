@@ -18,6 +18,8 @@ type ManagerOptions = {
   interruptedAction?: string;
   cancelSave?: boolean;
   missingFile?: ClientFileType;
+  partialAdd?: boolean;
+  blockEnabled?: boolean;
   beforeManage?: (request: ManageRequest) => Promise<void>;
 };
 
@@ -37,7 +39,11 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
   const savedFiles: { path: string; bytes: number[] }[] = [];
   const saveDialogs: string[] = [];
   let backups = [backup];
+  let clients = [client];
   let listenPort = 51820;
+  const blockStatus = options.blockEnabled
+    ? { enabled: true, in_force: true, networks: 123, leftover: false, active: true, rule: true, rule_first: true }
+    : { ...block, active: false, rule: false, rule_first: false };
 
   await page.route("https://api.github.com/repos/bivlked/amneziawg-installer/releases/latest", route =>
     route.fulfill({ json: { tag_name: "v6.8.0" }, headers: { "Access-Control-Allow-Origin": "*" } }));
@@ -85,7 +91,7 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
       }
       switch (action) {
         case "list":
-          return managementResult("list --json", JSON.stringify([options.legacyList ? { name: client.name, ip: client.ip } : client]));
+          return managementResult("list --json", JSON.stringify(options.legacyList ? [{ name: client.name, ip: client.ip }] : clients));
         case "list-text":
           return managementResult(action, "phone | 10.9.9.5 | Активен [осталось 7d]\n");
         case "stats":
@@ -98,22 +104,42 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
               interface: { name: "awg0", present: true, mtu: 1280, addresses: ["10.9.9.1/24"] },
               port: { number: listenPort, listening: true, source: "listen_port" },
               module: { loaded: true, version: "2.0.0" }, clients: { total: 1 },
-              firewall: { ufw_active: false, port_allowed: false }, block_ru: block,
+              firewall: { ufw_active: false, port_allowed: false }, block_ru: blockStatus,
               protocol: "awg2", endpoint: "vpn.example.test", exit_ip: "203.0.113.7", exit_ip_on_interface: true,
             },
           });
         case "block-ru":
-          if (request.blockRuAction !== "status") break;
-          return managementResult("block-ru status --json", "Test block-ru status", {
-            report: { ok: true, network: { command: "block-ru", ...block, active: false, rule: false, rule_first: false } },
+          if (request.blockRuAction !== "status" && request.blockRuAction !== "update") break;
+          return managementResult(`block-ru ${request.blockRuAction} --json`, "Test block-ru status", {
+            report: { ok: true, network: { command: "block-ru", ...blockStatus, changed: false } },
           });
         case "diagnose":
           return managementResult(action, "Test diagnostic output");
         case "restart":
         case "repair-module":
           return managementResult(action, `Test result for ${action}`, { report: { ok: true } });
-        case "add":
-          return managementResult(action, "Client added", { report: { ok: true, results: [{ name: "tablet", status: "created" }] } });
+        case "add": {
+          if (!Array.isArray(request.clientNames)) break;
+          const names: string[] = request.clientNames;
+          const created = options.partialAdd ? names.slice(0, 1) : names;
+          clients = [...clients, ...created.map(name => ({ ...client, name }))];
+          const results = names.map(name => ({ name, status: created.includes(name) ? "created" : "error" }));
+          const ok = created.length === names.length;
+          return managementResult(action, "Client add report", { success: ok, exitCode: ok ? 0 : 1, report: { ok, results } });
+        }
+        case "rename": {
+          const old = String(request.client);
+          const name = String(request.newName);
+          clients = clients.map(item => item.name === old ? { ...item, name } : item);
+          return managementResult(action, "Client renamed", { report: { ok: true, rename: { old, new: name } } });
+        }
+        case "modify":
+          return managementResult(action, "Client updated", { report: { ok: true } });
+        case "regen":
+          if (!Array.isArray(request.clientNames)) break;
+          return managementResult(action, "Clients regenerated", {
+            report: { ok: true, results: request.clientNames.map(name => ({ name, status: "regenerated" })) },
+          });
         case "expiry":
           return managementResult(action, "Client expiry", { report: { ok: true, expires_at: null, expires_at_error: null } });
         case "restore":
