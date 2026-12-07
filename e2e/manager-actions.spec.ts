@@ -1,0 +1,105 @@
+import { expect, test, type Page } from "@playwright/test";
+import { backup, backupBytes, client, config, openManager, png, vpnLink } from "./manager-fixture";
+
+async function openClientRow(page: Page) {
+  await page.getByRole("button", { name: /Клиенты$/ }).first().click();
+  const row = page.getByRole("row").filter({ hasText: client.name });
+  await expect(row.getByRole("button", { name: "Файлы" })).toBeEnabled();
+  return row;
+}
+
+test("client files copy the configuration and save the exact bytes for text and QR", async ({ page }) => {
+  const { clipboard, savedFiles, saveDialogs } = await openManager(page);
+  const row = await openClientRow(page);
+  await row.getByRole("button", { name: "Файлы" }).click();
+  const files = page.getByRole("dialog", { name: "Файлы клиента" });
+  const conf = files.locator("section").filter({ hasText: "phone.conf" });
+  await conf.getByRole("button", { name: "Копировать", exact: true }).click();
+  await expect.poll(() => clipboard).toEqual([config]);
+  await conf.getByRole("button", { name: "Сохранить", exact: true }).click();
+  await expect(conf.getByRole("button", { name: "Сохранено" })).toBeVisible();
+  await conf.getByRole("button", { name: "Показать QR" }).click();
+  const qr = page.getByRole("dialog", { name: "QR для AmneziaWG", exact: true });
+  await qr.getByRole("button", { name: "Сохранить PNG" }).click();
+  await expect(qr.getByRole("button", { name: "Сохранено" })).toBeVisible();
+  expect(saveDialogs).toEqual(["phone.conf", "phone.png"]);
+  expect(savedFiles).toEqual([
+    { path: "/test/output/phone.conf", bytes: [...Buffer.from(config)] },
+    { path: "/test/output/phone.png", bytes: [...Buffer.from(png, "base64")] },
+  ]);
+});
+
+test("a missing VPN QR leaves the link usable and canceling save writes no file", async ({ page }) => {
+  const { savedFiles, saveDialogs, clipboard } = await openManager(page, { missingFile: "vpnqr", cancelSave: true });
+  const row = await openClientRow(page);
+  await row.getByRole("button", { name: "Файлы" }).click();
+  const link = page.getByRole("dialog", { name: "Файлы клиента" }).locator("section").filter({ hasText: "Ссылка vpn://" });
+  await expect(link.getByText("QR недоступен", { exact: true })).toBeVisible();
+  await expect(link.getByRole("button", { name: "Показать QR" })).toHaveCount(0);
+  await link.getByRole("button", { name: "Копировать", exact: true }).click();
+  await expect.poll(() => clipboard).toEqual([vpnLink]);
+  const save = link.getByRole("button", { name: "Сохранить", exact: true });
+  await save.click();
+  await expect.poll(() => saveDialogs).toEqual(["phone.vpnuri"]);
+  await expect(save).toBeEnabled();
+  expect(savedFiles).toEqual([]);
+});
+
+test("expiry editor reads current expiry before saving the selected duration", async ({ page }) => {
+  const { requests } = await openManager(page);
+  const row = await openClientRow(page);
+  await row.getByRole("button", { name: /Изменить срок действия/ }).click();
+  await expect(page.getByText("Текущий срок: Без срока", { exact: true })).toBeVisible();
+  const form = page.locator("form.modal").filter({ has: page.getByRole("heading", { name: "Срок действия" }) });
+  await form.getByPlaceholder("Например, 7d").fill("3w");
+  await form.getByRole("button", { name: "Сохранить", exact: true }).click();
+  await expect(form).toHaveCount(0);
+  expect(requests.filter(request => request.action === "expiry")).toEqual([
+    expect.objectContaining({ action: "expiry", client: "phone" }),
+    expect.objectContaining({ action: "expiry", client: "phone", expiryAction: "set", expires: "3w" }),
+  ]);
+});
+
+test("a successful add clears the expiry field before the next client", async ({ page }) => {
+  await openManager(page);
+  await openClientRow(page);
+  const add = page.getByRole("button", { name: /Добавить клиента/ });
+  await add.click();
+  await page.getByPlaceholder("iphone macbook family").fill("tablet");
+  const duration = page.getByPlaceholder("Например, 7d");
+  await duration.fill("5h");
+  await page.getByRole("button", { name: "Добавить", exact: true }).click();
+  await expect(duration).toHaveCount(0);
+  await add.click();
+  await expect(duration).toHaveValue("");
+});
+
+test("backups download and restore the selected archive", async ({ page }) => {
+  const { savedFiles, requests } = await openManager(page);
+  await page.getByRole("button", { name: /Резервные копии$/ }).first().click();
+  const archive = page.locator(".backup-list article").filter({ hasText: backup.name });
+  await archive.getByRole("button", { name: "Скачать" }).click();
+  await expect.poll(() => savedFiles).toEqual([{ path: `/test/output/${backup.name}`, bytes: backupBytes }]);
+  await archive.getByRole("button", { name: "Восстановить" }).click();
+  const confirmation = page.getByRole("alertdialog");
+  await expect(confirmation.getByText(backup.name)).toBeVisible();
+  expect(requests.some(request => request.action === "restore")).toBe(false);
+  await confirmation.getByRole("button", { name: "Продолжить" }).click();
+  await expect(page.getByText("Операция успешно выполнена", { exact: true })).toBeVisible();
+  expect(requests).toContainEqual(expect.objectContaining({ action: "restore", backupPath: backup.path }));
+});
+
+test("changing the VPN port requires confirmation and rereads server state", async ({ page }) => {
+  const { requests } = await openManager(page);
+  await page.getByRole("button", { name: /Настройки сети$/ }).first().click();
+  await expect(page.getByText("51820", { exact: true })).toBeVisible();
+  await page.getByRole("spinbutton", { name: "Новый порт" }).fill("51830");
+  await page.getByRole("button", { name: "Изменить порт" }).click();
+  const confirmation = page.getByRole("alertdialog");
+  await expect(confirmation.getByRole("heading", { name: /51830/ })).toBeVisible();
+  expect(requests.some(request => request.action === "port")).toBe(false);
+  await confirmation.getByRole("button", { name: "Продолжить" }).click();
+  await expect(page.getByText("51830", { exact: true })).toBeVisible();
+  await expect.poll(() => requests.filter(request => request.action === "check").length).toBe(2);
+  expect(requests).toContainEqual(expect.objectContaining({ action: "port", listenPort: 51830 }));
+});
