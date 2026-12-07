@@ -246,18 +246,35 @@ function ActionButton({ pending, during, disabled, children, ...props }: Readonl
   </button>;
 }
 
+function blockStatusText(block: { in_force: boolean; enabled: boolean } | null): string {
+  if (!block) return "Состояние неизвестно";
+  if (block.in_force) return "Действует";
+  return block.enabled ? "Включён, но не действует" : "Выключен";
+}
+
+function firewallStatusText(firewall: ServerHealth["firewall"], port: number): string {
+  if (!firewall.ufw_active) return "Выключен";
+  if (!port) return "Включён";
+  return firewall.port_allowed ? "Порт разрешён" : "Порт не разрешён";
+}
+
+const portSourceLabels = new Map([["listen_port", "ListenPort"], ["init", "awgsetup_cfg.init"]]);
+
 function ServerHealthDetails({ health, versions }: Readonly<{ health: ServerHealth; versions: ServerVersions | null }>) {
   const { service, port, module, firewall, block_ru: block } = health;
-  const portSource = port.source === "listen_port" ? "ListenPort" : port.source === "init" ? "awgsetup_cfg.init" : null;
+  const { mtu, name, present, addresses } = health.interface;
+  const interfaceLabel = mtu ? `${name} · MTU ${mtu}` : name;
+  const portState = port.listening ? "прослушивается" : "не прослушивается";
+  const moduleLabel = module.version ? `Загружен · ${module.version}` : "Загружен";
   const info = [
     ["SSH", "Доступен"],
     ["Сервис", `${service.active ? "Активен" : "Неактивен"} · ${service.unit}`],
-    ["Интерфейс", health.interface.present ? `${health.interface.name}${health.interface.mtu ? ` · MTU ${health.interface.mtu}` : ""}` : "Отсутствует"],
-    ["Адреса интерфейса", health.interface.addresses.join(", ") || "—"],
-    ["UDP-порт", port.number ? `${port.number} · ${port.listening ? "прослушивается" : "не прослушивается"}` : "Не определён"],
-    ["Источник порта", portSource ?? "—"],
-    ["Модуль ядра", module.loaded ? `Загружен${module.version ? ` · ${module.version}` : ""}` : "Не загружен"],
-    ["UFW", firewall.ufw_active ? (port.number ? (firewall.port_allowed ? "Порт разрешён" : "Порт не разрешён") : "Включён") : "Выключен"],
+    ["Интерфейс", present ? interfaceLabel : "Отсутствует"],
+    ["Адреса интерфейса", addresses.join(", ") || "—"],
+    ["UDP-порт", port.number ? `${port.number} · ${portState}` : "Не определён"],
+    ["Источник порта", portSourceLabels.get(port.source ?? "") ?? "—"],
+    ["Модуль ядра", module.loaded ? moduleLabel : "Не загружен"],
+    ["UFW", firewallStatusText(firewall, port.number)],
     ["Клиенты", health.clients.total],
     ["Поколение протокола", health.protocol_error ? "Не удалось прочитать" : health.protocol ?? "—"],
     ["Версия скрипта", versions?.script_version ?? "—"],
@@ -266,7 +283,7 @@ function ServerHealthDetails({ health, versions }: Readonly<{ health: ServerHeal
   if (health.endpoint !== undefined) info.push(["Адрес входа", health.endpoint ?? automaticEndpointText]);
   if (health.exit_ip !== undefined) info.push(["Адрес выхода", health.exit_ip ?? unconfiguredExitIpText]);
   if (block) {
-    const status = block.in_force ? "Действует" : block.enabled ? "Включён, но не действует" : "Выключен";
+    const status = blockStatusText(block);
     info.push(["Запрет российских сетей", `${status} · Сетей в наборе: ${block.networks}`]);
   }
   return <>
