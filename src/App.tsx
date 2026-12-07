@@ -84,7 +84,7 @@ const automaticEndpointText = "Определяется автоматическ
 const unconfiguredExitIpText = "Отдельный адрес выхода не настроен";
 const clientNameHint = "До 63 символов: латинские буквы, цифры, дефис и подчёркивание.";
 const androidClientNameWarning = "AmneziaWG для Android не импортирует файл с именем туннеля длиннее 15 символов.";
-const clientDurationPattern = /^[1-9][0-9]{0,5}[hdw]$/;
+const clientDurationPattern = /^[1-9]\d{0,5}[hdw]$/;
 const clientDurationHint = "h — часы, d — дни, w — недели.";
 const networkActions = new Set(["port", "exit-ip", "block-ru"]);
 const clientChangeActions = new Set(["add", "remove", "regen", "modify", "rename", "expiry"]);
@@ -102,7 +102,7 @@ const pageMeta: Record<Page, { eyebrow: string; title: string; description: stri
 };
 
 function isValidClientName(name: string): boolean {
-  return /^[A-Za-z0-9_-]{1,63}$/.test(name) && !name.startsWith("--") && name !== "-h" && name !== "-v";
+  return /^[A-Za-z\d_-]{1,63}$/.test(name) && !name.startsWith("--") && name !== "-h" && name !== "-v";
 }
 
 function expiryText(client: ClientExpiry): string {
@@ -149,7 +149,8 @@ async function fetchLibraryRelease(signal: AbortSignal): Promise<LibraryRelease 
 
   const library = await fetch(`https://raw.githubusercontent.com/${repository}/${tag}/awg_common.sh`, { signal });
   if (!library.ok) return null;
-  const version = (await library.text()).match(/^AWG_COMMON_VERSION="(\d+\.\d+\.\d+)"\r?$/m)?.[1];
+  const source = await library.text();
+  const version = /^AWG_COMMON_VERSION="(\d+\.\d+\.\d+)"\r?$/m.exec(source)?.[1];
   return version ? { version, url: `https://github.com/${repository}/releases/tag/${tag}` } : null;
 }
 
@@ -225,11 +226,11 @@ function bytes(value = 0): string {
 }
 
 function decodeText(base64: string): string {
-  const binary = atob(base64); const bytes = Uint8Array.from(binary, c => c.charCodeAt(0)); return new TextDecoder().decode(bytes);
+  return new TextDecoder().decode(decodeBytes(base64));
 }
 
 function decodeBytes(base64: string): Uint8Array {
-  const binary = atob(base64); return Uint8Array.from(binary, c => c.charCodeAt(0));
+  return Uint8Array.from(atob(base64), character => character.codePointAt(0)!);
 }
 
 function explainConnectionError(message: string): string {
@@ -627,7 +628,7 @@ function App() {
         const textResult = await invoke<Result>("run_manage", { profile: targetProfile, request: { action: "list-text" } }).catch(() => null);
         if (textResult?.success) {
           for (const line of textResult.stdout.split("\n")) {
-            const match = line.match(/^\s*([A-Za-z0-9_-]+)\s*\|.*?(?:\[([^\]]+)\])?\s*$/);
+            const match = /^\s*([A-Za-z\d_-]+)\s*\|.*?(?:\[([^\]]+)\])?\s*$/.exec(line);
             if (match) expiryByName.set(match[1], match[2] ?? "Без срока");
           }
         }
