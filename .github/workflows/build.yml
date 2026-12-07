@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [macos-15, ubuntu-24.04]
+        platform: [macos-15, ubuntu-22.04, ubuntu-24.04]
 
     steps:
       - name: Checkout
@@ -128,6 +128,39 @@ jobs:
         env:
           APPLE_SIGNING_IDENTITY: "-"
         run: pnpm tauri build ${{ matrix.args }}
+
+      - name: Smoke test DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          dmg=(src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          bash .github/scripts/smoke-test-dmg.sh "${dmg[0]}"
+
+      - name: Install Linux smoke test tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y xvfb xauth xdotool openssh-client
+
+      - name: Smoke test DEB and AppImage on Ubuntu
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          deb=(src-tauri/target/release/bundle/deb/*.deb)
+          appimage=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          chmod +x "${appimage[0]}"
+          xvfb-run -a bash .github/scripts/smoke-test-linux.sh "${appimage[0]}" --appimage-extract-and-run
+          sudo apt-get install -y "./${deb[0]}"
+          xvfb-run -a bash .github/scripts/smoke-test-linux.sh "$(command -v amneziawg-manager)"
+
+      - name: Smoke test RPM on Fedora
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          rpm=(src-tauri/target/release/bundle/rpm/*.rpm)
+          docker run --rm --volume "$PWD:/workspace:ro" fedora:44 bash -euc '
+            dnf install -y webkit2gtk4.1 xorg-x11-server-Xvfb xorg-x11-xauth xdotool openssh-clients util-linux shadow-utils "$1"
+            useradd --create-home smoke
+            runuser -u smoke -- xvfb-run -a bash /workspace/.github/scripts/smoke-test-linux.sh "$(command -v amneziawg-manager)"
+          ' -- "/workspace/${rpm[0]}"
 
       - name: Upload macOS artifacts
         if: runner.os == 'macOS'
