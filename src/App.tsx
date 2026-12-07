@@ -442,7 +442,8 @@ function App() {
   const [outputPage, setOutputPage] = useState<Page | null>(null);
   const [lastCommand, setLastCommand] = useState("");
   const [notice, setNotice] = useState<{ kind: "success" | "error" | "warning"; text: string } | null>(null);
-  const [operationResults, setOperationResults] = useState<ClientOperationResult[]>([]);
+  const [operationResults, setOperationResults] = useState<(ClientOperationResult & { id: number })[]>([]);
+  const nextOperationResultId = useRef(0);
   const [showSettings, setShowSettings] = useState(false);
   const [connectionError, setConnectionError] = useState("");
   const [failedConnection, setFailedConnection] = useState("");
@@ -682,7 +683,7 @@ function App() {
       if (targetProfile === profile && (result.success || result.health)) setFailedConnection("");
       setLastCommand(result.displayCommand); setOutput(formatOutput(result));
       setNotice({ kind: result.success ? "success" : "error", text: describeOperation(result, json) });
-      setOperationResults(result.report?.results ?? []);
+      setOperationResults((result.report?.results ?? []).map(row => ({ ...row, id: nextOperationResultId.current++ })));
       return result;
     } catch (error) {
       if (scope && isUncertainResult(error)) recordUnknownOutcome(scope, error, targetProfile);
@@ -1342,7 +1343,7 @@ function App() {
         <div className="panel-title"><h2>Результат операции</h2></div>
         <div className="table-wrap"><table>
           <thead><tr><th>Клиент</th><th>Результат</th></tr></thead>
-          <tbody>{operationResults.map((row, index) => <tr key={index}>
+          <tbody>{operationResults.map(row => <tr key={row.id}>
             <td>{row.name}</td><td>{operationStatuses.get(row.status) ?? `Неизвестный результат: ${row.status}`}</td>
           </tr>)}</tbody>
         </table></div>
