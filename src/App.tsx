@@ -1,4 +1,4 @@
-import { type ButtonHTMLAttributes, type SubmitEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type ButtonHTMLAttributes, type FocusEvent, type KeyboardEvent as ReactKeyboardEvent, type SubmitEvent, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
@@ -1243,7 +1243,18 @@ function App() {
     element.style.top = `${Math.max(inset, Math.min(top, window.innerHeight - height - inset))}px`;
   }
 
-  function positionClientEditMenu(element: HTMLDivElement | null) {
+  function closeClientEditMenuOnBlur(event: FocusEvent<HTMLButtonElement>) {
+    const control = event.currentTarget.closest(".client-edit-control");
+    if (!control?.contains(event.relatedTarget)) setClientEditMenu(null);
+  }
+
+  function closeClientEditMenuOnEscape(event: ReactKeyboardEvent<HTMLButtonElement>) {
+    if (event.key !== "Escape" || !clientEditMenu) return;
+    clientEditMenu.anchor.focus({ preventScroll: true });
+    setClientEditMenu(null);
+  }
+
+  function positionClientEditMenu(element: HTMLFieldSetElement | null) {
     if (!element || !clientEditMenu) return;
     const anchor = clientEditMenu.anchor.getBoundingClientRect();
     const { width, height } = element.getBoundingClientRect();
@@ -1353,17 +1364,9 @@ function App() {
               <td>{supportsExpiry ? <button className="row-action" disabled={clientActionsDisabled} aria-label={`Изменить срок действия: ${expiryText(client)}`} data-tooltip="Изменить срок действия" onClick={() => openExpiry(client)}>{expiryText(client)}</button> : expiryText(client)}</td>
               <td><div className="row-actions">
                 <button className="row-action" disabled={busy || clientsStale} onClick={() => openClientFiles(client)}>Файлы</button>
-                {supportsRename ? <div className="client-edit-control"
-                  onBlur={event => {
-                    if (clientEditMenu?.client === client.name && !event.currentTarget.contains(event.relatedTarget)) setClientEditMenu(null);
-                  }}
-                  onKeyDown={event => {
-                    if (event.key === "Escape" && clientEditMenu?.client === client.name) {
-                      clientEditMenu.anchor.focus({ preventScroll: true });
-                      setClientEditMenu(null);
-                    }
-                  }}>
+                {supportsRename ? <div className="client-edit-control">
                   <button type="button" className="row-action client-edit-toggle" disabled={clientActionsDisabled}
+                    onBlur={closeClientEditMenuOnBlur} onKeyDown={closeClientEditMenuOnEscape}
                     aria-expanded={clientEditMenu?.client === client.name}
                     aria-controls={clientEditMenu?.client === client.name ? "client-edit-menu" : undefined}
                     onClick={event => {
@@ -1375,10 +1378,10 @@ function App() {
                       <path d="m3 6 5 5 5-5" />
                     </svg>
                   </button>
-                  {clientEditMenu?.client === client.name && <div id="client-edit-menu" className="client-edit-menu" ref={positionClientEditMenu} role="group" aria-label={`Действия для клиента ${client.name}`} onMouseDown={event => event.preventDefault()}>
-                    <button type="button" disabled={clientActionsDisabled} onClick={() => { setClientEditMenu(null); openClientEditor(client.name); }}>Изменить конфигурацию</button>
-                    <button type="button" disabled={clientActionsDisabled} onClick={() => { setClientEditMenu(null); openRenameEditor(client.name); }}>Переименовать</button>
-                  </div>}
+                  {clientEditMenu?.client === client.name && <fieldset id="client-edit-menu" className="client-edit-menu" ref={positionClientEditMenu} aria-label={`Действия для клиента ${client.name}`}>
+                    <button type="button" disabled={clientActionsDisabled} onMouseDown={event => event.preventDefault()} onBlur={closeClientEditMenuOnBlur} onKeyDown={closeClientEditMenuOnEscape} onClick={() => { setClientEditMenu(null); openClientEditor(client.name); }}>Изменить конфигурацию</button>
+                    <button type="button" disabled={clientActionsDisabled} onMouseDown={event => event.preventDefault()} onBlur={closeClientEditMenuOnBlur} onKeyDown={closeClientEditMenuOnEscape} onClick={() => { setClientEditMenu(null); openRenameEditor(client.name); }}>Переименовать</button>
+                  </fieldset>}
                 </div> : <button className="row-action" disabled={clientActionsDisabled} onClick={() => openClientEditor(client.name)}>Изменить</button>}
               </div></td>
             </tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody>
