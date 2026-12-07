@@ -191,13 +191,20 @@ const operationStatuses = new Map([
 function describeNetworkOperation(result: Result): string | undefined {
   const network = result.report?.network;
   if (network?.command === "port") {
-    if (network.changed && !result.success) return `UDP-порт уже изменён на ${network.new}, но не все конфиги перевыпущены. С ошибкой: ${network.failed ?? "неизвестно"}.`;
-    if (result.success && network.changed) return `UDP-порт изменён на ${network.new}. Перевыпущено конфигов: ${network.regenerated ?? "—"}.`;
-    if (result.success) return network.init_synced ? `Порт ${network.new} записан в awgsetup_cfg.init.` : `UDP-порт остался прежним: ${network.new}.`;
+    return describePortOperation(network, result.success);
   }
   if (network?.command === "exit-ip" && result.success) {
     return network.exit_ip ? `Адрес выхода: ${network.exit_ip}.` : "Отдельный адрес выхода выключен.";
   }
+}
+
+function describePortOperation(port: Extract<NetworkReport, { command: "port" }>, success: boolean): string | undefined {
+  if (!success) {
+    if (!port.changed) return undefined;
+    return `UDP-порт уже изменён на ${port.new}, но не все конфиги перевыпущены. С ошибкой: ${port.failed ?? "неизвестно"}.`;
+  }
+  if (port.changed) return `UDP-порт изменён на ${port.new}. Перевыпущено конфигов: ${port.regenerated ?? "—"}.`;
+  return port.init_synced ? `Порт ${port.new} записан в awgsetup_cfg.init.` : `UDP-порт остался прежним: ${port.new}.`;
 }
 
 type ManageRequest = { action: string } & Record<string, unknown>;
@@ -336,6 +343,10 @@ function parseClientList(stdout: string): Client[] {
     throw new Error("Сервер вернул некорректный список клиентов");
   }
   return clients;
+}
+
+function focusDialogInput(input: HTMLInputElement | null) {
+  input?.focus({ preventScroll: true });
 }
 
 function parseLegacyExpiry(stdout: string): Map<string, string> {
@@ -608,7 +619,7 @@ function App() {
   const validRename = isValidClientName(newClientName) && newClientName !== renameEditor?.client;
   const canSubmitRename = renameEditor !== null && renameEditor.profile === profile &&
     supportsRename && !clientActionsDisabled && validRename && clients.some(client => client.name === renameEditor.client);
-  const modalOpen = showSettings || showAdd || !!(confirmation || expiryEditor || editClient || renameEditor || clientFiles);
+  const modalOpen = showSettings || showAdd || [confirmation, expiryEditor, editClient, renameEditor, clientFiles].some(Boolean);
   const filesBusy = pending?.action === "client-files";
   const saveProgress = writingFile ? "Сохраняем…" : "Выбираем место…";
   const profileId = `${draftProfile.user}@${draftProfile.host}:${draftProfile.port}`;
@@ -730,27 +741,31 @@ function App() {
       }
       return true;
     } catch (error) {
-      const message = explainConnectionError(sshErrorText(error).replace(/^Error:\s*/, ""));
-      if (!connectTo || targetProfile === profile) {
-        setClientsStale(true);
-        setSelected(new Set());
-      }
-      if (connectTo) {
-        const target = `${targetProfile.user}@${serverAddress(targetProfile)}`;
-        const activeServer = connected ? ` Активный сервер: ${profile.user}@${serverAddress(profile)}.` : "";
-        const summary = `Не удалось подключиться к ${target}.${activeServer}`;
-        setFailedConnection(summary);
-        setConnectionError(`${summary}\n\n${message}`);
-        setNotice({ kind: "error", text: summary });
-        setShowSettings(true);
-      } else {
-        setNotice(previous => {
-          const previousMessage = quiet && previous ? previous.text + "\n" : "";
-          return { kind: "error", text: `${previousMessage}Не удалось загрузить список клиентов: ${message}` };
-        });
-      }
+      reportRefreshFailure(error, connectTo, quiet);
       return false;
     }
+  }
+
+  function reportRefreshFailure(error: unknown, connectTo: Profile | undefined, quiet: boolean) {
+    const message = explainConnectionError(sshErrorText(error).replace(/^Error:\s*/, ""));
+    if (!connectTo || connectTo === profile) {
+      setClientsStale(true);
+      setSelected(new Set());
+    }
+    if (connectTo) {
+      const target = `${connectTo.user}@${serverAddress(connectTo)}`;
+      const activeServer = connected ? ` Активный сервер: ${profile.user}@${serverAddress(profile)}.` : "";
+      const summary = `Не удалось подключиться к ${target}.${activeServer}`;
+      setFailedConnection(summary);
+      setConnectionError(`${summary}\n\n${message}`);
+      setNotice({ kind: "error", text: summary });
+      setShowSettings(true);
+      return;
+    }
+    setNotice(previous => {
+      const previousMessage = quiet && previous ? previous.text + "\n" : "";
+      return { kind: "error", text: `${previousMessage}Не удалось загрузить список клиентов: ${message}` };
+    });
   }
 
   function connect() {
@@ -1060,8 +1075,9 @@ function App() {
   function addClients(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!canAddClients) return;
+    const pskMode = usePresharedKey ? "enabled" : "disabled";
     const pskOverride = serverVersions && usePresharedKey !== hasDefaultPresharedKey
-      ? (usePresharedKey ? "enabled" : "disabled")
+      ? pskMode
       : null;
     return perform("add", async () => {
       const result = await runClientOperation({
@@ -1189,19 +1205,23 @@ function App() {
         await run({ action, backupPath: confirmed.path }, { profile: targetProfile });
         await Promise.all([refresh({ quiet: true }), loadBackups(false)]);
       } else if (confirmed.action === "delete-backup") {
-        try {
-          await invoke("delete_backup", { profile: targetProfile, path: confirmed.path });
-        } catch (error) {
-          if (isUncertainResult(error)) recordUnknownOutcome("backups", error, targetProfile);
-          throw error;
-        }
-        setNotice({ kind: "success", text: `Резервная копия удалена: ${confirmed.message}` });
-        await loadBackups(false);
+        await deleteConfirmedBackup(confirmed.path, confirmed.message, targetProfile);
       } else {
         setPage(action === "restart" ? "restart" : "module");
         await run({ action }, { profile: targetProfile });
       }
     });
+  }
+
+  async function deleteConfirmedBackup(path: string, name: string, targetProfile: Profile) {
+    try {
+      await invoke("delete_backup", { profile: targetProfile, path });
+    } catch (error) {
+      if (isUncertainResult(error)) recordUnknownOutcome("backups", error, targetProfile);
+      throw error;
+    }
+    setNotice({ kind: "success", text: `Резервная копия удалена: ${name}` });
+    await loadBackups(false);
   }
 
   function regenerateSelected() {
@@ -1244,6 +1264,7 @@ function App() {
   function toggle(name: string) { setSelected(current => { const next = new Set(current); next.has(name) ? next.delete(name) : next.add(name); return next }) }
   const meta = pageMeta[page];
   const displayedNotice = pending ? { kind: "busy", text: "Операция выполняется…" } : notice;
+  const backupsEmptyMessage = isPending("backups") ? "Загружаем резервные копии…" : "Резервные копии не найдены";
   const noticeIcon = displayedNotice?.kind === "success" ? "✓" : "!";
   const lastResultOutput = outputPage === page ? output : "Нет данных для этой страницы";
 
@@ -1369,8 +1390,7 @@ function App() {
           </p>}
         </section>
       </>}
-      {page === "clients" && <>
-        <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions">
+      {page === "clients" && <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions">
           <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={() => confirmRemote({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", clientNames: clients.map(client => client.name), message: "Будут обновлены .conf, QR-коды и vpn:// URI клиентов из текущего списка. Новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>
           {supportsRouteReset && <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={confirmRouteReset}>Сбросить маршруты</button>}
         </div></div>
@@ -1413,8 +1433,7 @@ function App() {
               </div></td>
             </tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody>
           </table></div>
-        </section>
-      </>}
+        </section>}
       {page === "stats" && <section className="panel stats-panel">
         <div className="panel-title"><div><h2>Трафик клиентов</h2><p>Данные команды stats --json</p></div></div>
         {statsStale && connected && !isPending("stats") && <output className="notice warning data-warning"><strong>Актуальная статистика недоступна. Нажмите «Обновить».</strong></output>}
@@ -1434,8 +1453,9 @@ function App() {
               <button className="danger" disabled={mutationDisabled} onClick={() => confirmRemote({ action: "delete-backup", title: "Удалить резервную копию?", message: item.name, path: item.path })}>Удалить</button>
             </div>
           </article>;
-        }) : backupError ? <div className="inline-error" role="alert"><strong>Не удалось загрузить резервные копии</strong><pre>{backupError}</pre></div>
-          : <div className="empty">{isPending("backups") ? "Загружаем резервные копии…" : "Резервные копии не найдены"}</div>}</div>
+        }) : null}
+          {!backups.length && backupError && <div className="inline-error" role="alert"><strong>Не удалось загрузить резервные копии</strong><pre>{backupError}</pre></div>}
+          {!backups.length && !backupError && <div className="empty">{backupsEmptyMessage}</div>}</div>
       </section>}
       {page === "network" && <NetworkSettings status={networkStatus} busy={mutationDisabled} supportsBlockRu={supportsBlockRu}
         updatingBlock={isPending("block-ru-update")} onChange={confirmNetworkChange}
@@ -1491,7 +1511,7 @@ function App() {
 
     {showAdd && <div className="modal-backdrop"><form className="modal small client-name-modal" onSubmit={addClients}>
       <div className="modal-head"><h2>Добавить клиентов</h2><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setShowAdd(false)}>×</button></div>
-      <label>Имена{" "}<input autoFocus required disabled={busy} placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">{clientNameHint} Разделяйте имена пробелом или запятой.</span></label>
+      <label>Имена{" "}<input ref={focusDialogInput} required disabled={busy} placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">{clientNameHint} Разделяйте имена пробелом или запятой.</span></label>
       {newClientNames.some(name => name.length > 15) && <p className="modal-note">{androidClientNameWarning}</p>}
       <label>Срок действия
         <input disabled={busy} pattern={clientDurationPattern.source} placeholder="Например, 7d" value={expires} onChange={event => setExpires(event.target.value)} aria-invalid={!validAddDuration || undefined} />
@@ -1522,7 +1542,7 @@ function App() {
     {editClient && <div className="modal-backdrop"><form className="modal small" onSubmit={modifyClient}>
       <div className="modal-head"><div><p className="eyebrow">{editClient}</p><h2>Изменить конфигурацию</h2></div><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setEditClient(null)}>×</button></div>
       <label>Параметр<select disabled={busy} value={editParameter} onChange={e => setEditParameter(e.target.value)}><option>DNS</option><option>Endpoint</option><option>AllowedIPs</option><option>PersistentKeepalive</option></select></label>
-      <label>Новое значение{" "}<input disabled={busy} autoFocus required placeholder={editValuePlaceholders.get(editParameter) ?? "Значение"} value={editValue} onChange={e => setEditValue(e.target.value)} /></label>
+      <label>Новое значение{" "}<input disabled={busy} ref={focusDialogInput} required placeholder={editValuePlaceholders.get(editParameter) ?? "Значение"} value={editValue} onChange={e => setEditValue(e.target.value)} /></label>
       <p className="modal-note">После изменения скрипт автоматически обновит QR-код и vpn:// URI.</p>
       {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
       <ActionButton className="primary full" disabled={busy} pending={isPending("modify")} during="Сохраняем…">Сохранить</ActionButton>
