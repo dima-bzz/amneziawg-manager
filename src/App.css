@@ -143,6 +143,7 @@ button[aria-busy="true"] { cursor: default; opacity: .9; }
 }
 .health-grid dt { margin-bottom: 5px; color: #78818c; font-size: 11px; }
 .health-grid dd { margin: 0; font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
+.panel output.health-grid { color: #9299a2; font-size: 11px; }
 .panel .health-warning { margin: 0 20px 16px; padding: 10px 12px; border-radius: 8px; color: #8a561b; background: #fff5e4; }
 .health-details > summary { padding: 14px 20px; border-top: 1px solid #edf0f2; cursor: pointer; font-size: 12px; }
 .network-panel-body { display: grid; gap: 13px; padding: 17px 20px; }

@@ -1231,7 +1231,7 @@ function App() {
         </div>
       </header>
 
-      {displayedNotice && <div className={`notice ${displayedNotice.kind}`} role="status"><span>{busy ? <i className="spinner" aria-hidden="true" /> : displayedNotice.kind === "success" ? "✓" : "!"}</span><strong>{displayedNotice.text}</strong>{!busy && lastCommand && <small>{lastCommand}</small>}</div>}
+      {displayedNotice && <output className={`notice ${displayedNotice.kind}`}><span>{busy ? <i className="spinner" aria-hidden="true" /> : displayedNotice.kind === "success" ? "✓" : "!"}</span><strong>{displayedNotice.text}</strong>{!busy && lastCommand && <small>{lastCommand}</small>}</output>}
       {recovery && <div className="notice warning recovery-notice" role="alert">
         <span>!</span><strong>Результат команды неизвестен: {recovery.message}. {recovery.checked
           ? "Состояние перечитано. Разрешайте повтор только после того, как убедитесь, что прежняя команда завершилась."
@@ -1280,9 +1280,9 @@ function App() {
           <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={() => confirmRemote({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", clientNames: clients.map(client => client.name), message: "Будут обновлены .conf, QR-коды и vpn:// URI клиентов из текущего списка. Новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>
           {supportsRouteReset && <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={confirmRouteReset}>Сбросить маршруты</button>}
         </div></div>
-          {clientsStale && connected && <div className="notice warning data-warning" role="status"><strong>Список клиентов не актуален. Обновите его, чтобы выполнять действия над клиентами.</strong></div>}
+          {clientsStale && connected && <output className="notice warning data-warning"><strong>Список клиентов не актуален. Обновите его, чтобы выполнять действия над клиентами.</strong></output>}
           {selected.size > 0 && <div className="client-selection-bar">
-            <span role="status">Выбрано: {selected.size}</span>
+            <output>Выбрано: {selected.size}</output>
             <div className="selection-actions">
               <ActionButton className="secondary" disabled={clientActionsDisabled} pending={isPending("regen-selected")} during="Перевыпускаем…" onClick={regenerateSelected}>Перевыпустить конфиги</ActionButton>
               <button className="danger" disabled={clientActionsDisabled} onClick={() => confirmRemote({ action: "remove", title: "Удалить клиентов?", message: "Доступ к VPN для выбранных клиентов будет удалён.", clientNames: [...selected] })}>Удалить</button>
@@ -1330,7 +1330,7 @@ function App() {
         </section>
       </> : page === "stats" ? <section className="panel stats-panel">
         <div className="panel-title"><div><h2>Трафик клиентов</h2><p>Данные команды stats --json</p></div></div>
-        {statsStale && connected && !isPending("stats") && <div className="notice warning data-warning" role="status"><strong>Актуальная статистика недоступна. Нажмите «Обновить».</strong></div>}
+        {statsStale && connected && !isPending("stats") && <output className="notice warning data-warning"><strong>Актуальная статистика недоступна. Нажмите «Обновить».</strong></output>}
         <div className="table-wrap"><table><thead><tr><th>Клиент</th><th>IP</th><th>Получено</th><th>Отправлено</th><th>Последний handshake</th><th>Статус</th></tr></thead><tbody>{stats.length ? stats.map(row => <tr key={row.name}><td><strong>{row.name}</strong></td><td className="mono">{row.ip ?? "—"}</td><td>{bytes(row.rx)}</td><td>{bytes(row.tx)}</td><td>{row.last_handshake ? new Date(row.last_handshake * 1000).toLocaleString("ru-RU") : "Никогда"}</td><td><span className="status">{row.status ?? "Нет данных"}</span></td></tr>) : <tr><td className="empty" colSpan={6}>{isPending("stats") ? "Загружаем статистику…" : "Статистика отсутствует"}</td></tr>}</tbody></table></div>
       </section>
       : page === "backups" ? <section className="panel backups-panel">
@@ -1355,7 +1355,7 @@ function App() {
         onUpdateBlock={() => perform("block-ru-update", () => applyNetworkChange({ action: "block-ru", blockRuAction: "update" }))} />
       : page === "check" ? <section className="panel result-panel">
         <div className="panel-title"><h2>Состояние сервера</h2></div>
-        {isPending("check") ? <p className="health-grid" role="status">Проверяем сервер…</p>
+        {isPending("check") ? <output className="health-grid">Проверяем сервер…</output>
           : serverHealth ? <ServerHealthDetails health={serverHealth} versions={serverVersions} />
           : <p className="health-grid">Нет данных о состоянии сервера.</p>}
         {!busy && outputPage === "check" && <details className="health-details"><summary>Вывод проверки</summary><pre>{output}</pre></details>}
@@ -1422,7 +1422,7 @@ function App() {
 
     {expiryEditor && <div className="modal-backdrop"><form className="modal small" onSubmit={saveExpiry}>
       <div className="modal-head"><div><p className="eyebrow">{expiryEditor.client}</p><h2>Срок действия</h2></div><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setExpiryEditor(null)}>×</button></div>
-      <p className="modal-note" role="status">{isPending("expiry-read") ? "Запрашиваем текущий срок…" : `Текущий срок: ${expiryText(expiryEditor.current)}`}</p>
+       <output className="modal-note">{isPending("expiry-read") ? "Запрашиваем текущий срок…" : `Текущий срок: ${expiryText(expiryEditor.current)}`}</output>
       <label>Действие<select disabled={busy} value={expiryEditor.action} onChange={e => setExpiryEditor({ ...expiryEditor, action: e.target.value as ExpiryAction })}>
         <option value="set">Задать срок от текущего момента</option><option value="extend" disabled={!canExtendExpiry}>Продлить</option><option value="clear">Снять ограничение по сроку</option>
       </select></label>
@@ -1464,7 +1464,7 @@ function App() {
       {qrPreview ? <div className="qr-preview">
         <img src={`data:image/png;base64,${qrPreview.file.base64}`} alt={qrPreview.label} />
         <ActionButton className="secondary" disabled={busy} pending={isPending("save-file", qrPreview.file.name)} during={saveProgress} onClick={() => saveClientFile(qrPreview.file)}>{savedFile?.name === qrPreview.file.name ? "Сохранено" : "Сохранить PNG"}</ActionButton>
-      </div> : filesBusy ? <div className="files-loading" role="status"><i className="spinner dark" aria-hidden="true" />Получаем файлы с сервера…</div> : <>
+      </div> : filesBusy ? <output className="files-loading"><i className="spinner dark" aria-hidden="true" />Получаем файлы с сервера…</output> : <>
         {([["conf", "qr"], ["vpnuri", "vpnqr"]] as const).map(([textKind, qrKind]) => {
           const textArtifact = clientFiles.artifacts.find(artifact => artifact.kind === textKind);
           const qrArtifact = clientFiles.artifacts.find(artifact => artifact.kind === qrKind);
