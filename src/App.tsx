@@ -240,13 +240,13 @@ function explainConnectionError(message: string): string {
   return message;
 }
 
-function ActionButton({ pending, during, disabled, children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { pending: boolean; during: string }) {
+function ActionButton({ pending, during, disabled, children, ...props }: Readonly<ButtonHTMLAttributes<HTMLButtonElement> & { pending: boolean; during: string }>) {
   return <button {...props} disabled={disabled || pending} aria-busy={pending || undefined}>
     {pending ? <><i className="button-spinner" aria-hidden="true" />{during}</> : children}
   </button>;
 }
 
-function ServerHealthDetails({ health, versions }: { health: ServerHealth; versions: ServerVersions | null }) {
+function ServerHealthDetails({ health, versions }: Readonly<{ health: ServerHealth; versions: ServerVersions | null }>) {
   const { service, port, module, firewall, block_ru: block } = health;
   const portSource = port.source === "listen_port" ? "ListenPort" : port.source === "init" ? "awgsetup_cfg.init" : null;
   const info = [
@@ -277,21 +277,21 @@ function ServerHealthDetails({ health, versions }: { health: ServerHealth; versi
   </>;
 }
 
-function ClientFileError({ label, reason }: { label: string; reason: unknown }) {
+function ClientFileError({ label, reason }: Readonly<{ label: string; reason: unknown }>) {
   return <details className="inline-error">
     <summary>{label} — не удалось получить</summary>
     <pre>{String(reason)}</pre>
   </details>;
 }
 
-function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChange, onUpdateBlock }: {
+function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChange, onUpdateBlock }: Readonly<{
   status: NetworkStatus;
   busy: boolean;
   supportsBlockRu: boolean;
   updatingBlock: boolean;
   onChange: (change: NetworkChange) => void;
   onUpdateBlock: () => void;
-}) {
+}>) {
   const [port, setPort] = useState("");
   const [exitIp, setExitIp] = useState("");
   const block = status.block;
