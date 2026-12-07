@@ -332,6 +332,32 @@ function showModalDialog(dialog: HTMLDialogElement | null) {
   if (dialog && !dialog.open) dialog.showModal();
 }
 
+function parseClientList(stdout: string): Client[] {
+  const parsed = JSON.parse(stdout);
+  const clients: Client[] = Array.isArray(parsed) ? parsed : parsed?.clients;
+  if (!Array.isArray(clients) || clients.some(client => typeof client?.name !== "string")) {
+    throw new Error("Сервер вернул некорректный список клиентов");
+  }
+  return clients;
+}
+
+function parseLegacyExpiry(stdout: string): Map<string, string> {
+  const expiryByName = new Map<string, string>();
+  for (const line of stdout.split("\n")) {
+    const client = /^\s*([A-Za-z\d_-]+)\s*\|/.exec(line);
+    if (!client) continue;
+    const details = line.slice(client[0].length).trimEnd();
+    const end = details.length - 1;
+    const previousBracket = details.lastIndexOf("]", end - 1);
+    const start = details.indexOf("[", previousBracket + 1);
+    const expiry = details.endsWith("]") && start >= 0 && start + 1 < end
+      ? details.slice(start + 1, end)
+      : "Без срока";
+    expiryByName.set(client[1], expiry);
+  }
+  return expiryByName;
+}
+
 function ClientFileError({ label, reason }: Readonly<{ label: string; reason: unknown }>) {
   return <details className="inline-error">
     <summary>{label} — не удалось получить</summary>
@@ -666,28 +692,11 @@ function App() {
       const request = { action: "list", verbose: false };
       const result = await invoke<Result>("run_manage", { profile: targetProfile, request });
       if (!result.success) throw new Error(result.stderr || "Команда завершилась с ошибкой");
-      const parsed = JSON.parse(result.stdout);
-      const jsonClients: Client[] = Array.isArray(parsed) ? parsed : parsed?.clients;
-      if (!Array.isArray(jsonClients) || jsonClients.some(client => typeof client?.name !== "string")) {
-        throw new Error("Сервер вернул некорректный список клиентов");
-      }
-      const expiryByName = new Map<string, string>();
+      const jsonClients = parseClientList(result.stdout);
+      let expiryByName = new Map<string, string>();
       if (jsonClients.some(client => client.expires_at === undefined)) {
         const textResult = await invoke<Result>("run_manage", { profile: targetProfile, request: { action: "list-text" } }).catch(() => null);
-        if (textResult?.success) {
-          for (const line of textResult.stdout.split("\n")) {
-            const client = /^\s*([A-Za-z\d_-]+)\s*\|/.exec(line);
-            if (!client) continue;
-            const details = line.slice(client[0].length).trimEnd();
-            const end = details.length - 1;
-            const previousBracket = details.lastIndexOf("]", end - 1);
-            const start = details.indexOf("[", previousBracket + 1);
-            const expiry = details.endsWith("]") && start >= 0 && start + 1 < end
-              ? details.slice(start + 1, end)
-              : "Без срока";
-            expiryByName.set(client[1], expiry);
-          }
-        }
+        if (textResult?.success) expiryByName = parseLegacyExpiry(textResult.stdout);
       }
       const switching = !!connectTo && targetProfile !== profile;
       const previousVersions = switching ? null : serverVersions;
@@ -729,7 +738,10 @@ function App() {
         setNotice({ kind: "error", text: summary });
         setShowSettings(true);
       } else {
-        setNotice(previous => ({ kind: "error", text: `${quiet && previous ? `${previous.text}\n` : ""}Не удалось загрузить список клиентов: ${message}` }));
+        setNotice(previous => {
+          const previousMessage = quiet && previous ? previous.text + "\n" : "";
+          return { kind: "error", text: `${previousMessage}Не удалось загрузить список клиентов: ${message}` };
+        });
       }
       return false;
     }
