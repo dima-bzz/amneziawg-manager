@@ -130,6 +130,8 @@ button[aria-busy="true"] { cursor: default; opacity: .9; }
 }
 .client-edit-menu button:enabled:hover { background: #f0f2f4; }
 .library-update-link { padding: 0; border: 0; color: #6254c7; background: transparent; font: inherit; text-decoration: underline; }
+.server-card .library-version-note { margin: 0; padding: 10px 20px; line-height: 1.45; color: #6b7480; background: #f5f6f8; }
+.server-card .library-version-warning { color: #8a561b; background: #fff5e4; }
 .clients-panel .status,
 .client-expiry-heading { white-space: nowrap; }
 .health-grid {

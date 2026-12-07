@@ -474,6 +474,9 @@ function App() {
   const connectionDotClass = connecting ? "connecting" : failedConnection ? "failed" : connected ? "online" : "";
   const serverVersions = server?.versions ?? null;
   const libraryVersion = serverVersions?.common_version;
+  const serverVersionsDiffer = libraryVersion && serverVersions.script_version !== libraryVersion;
+  const serverVersionSeriesDiffer = libraryVersion &&
+    serverVersions.script_version.split(".", 2).join(".") !== libraryVersion.split(".", 2).join(".");
   const hasLibraryVersion = Boolean(libraryVersion);
   const [libraryRelease, setLibraryRelease] = useState<LibraryRelease | null>(null);
   useEffect(() => {
@@ -1265,6 +1268,11 @@ function App() {
               }}>Доступна {libraryUpdate.version}</button></>}
             </dd></div>}
           </dl>
+          {serverVersionsDiffer && <p className={`library-version-note${serverVersionSeriesDiffer ? " library-version-warning" : ""}`}>
+            {serverVersionSeriesDiffer
+              ? "Основные версии скрипта и библиотеки различаются. Проверьте совместимость файлов на сервере."
+              : "Патч-версии скрипта и библиотеки различаются."}
+          </p>}
         </section>
       </> : page === "clients" ? <>
         <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions">
