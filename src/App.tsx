@@ -85,6 +85,7 @@ const unconfiguredExitIpText = "Отдельный адрес выхода не 
 const clientNameHint = "До 63 символов: латинские буквы, цифры, дефис и подчёркивание.";
 const androidClientNameWarning = "AmneziaWG для Android не импортирует файл с именем туннеля длиннее 15 символов.";
 const clientDurationPattern = /^[1-9]\d{0,5}[hdw]$/;
+const editValuePlaceholders = new Map([["DNS", "1.1.1.1,1.0.0.1"], ["PersistentKeepalive", "25"]]);
 const clientDurationHint = "h — часы, d — дни, w — недели.";
 const networkActions = new Set(["port", "exit-ip", "block-ru"]);
 const clientChangeActions = new Set(["add", "remove", "regen", "modify", "rename", "expiry"]);
@@ -556,8 +557,16 @@ function App() {
   const connected = server !== null;
   const connecting = pending?.action === "connect";
   const connectionOnline = connected && !failedConnection;
-  const connectionStatus = connecting ? "Подключение…" : failedConnection ? "Не удалось подключиться" : connected ? "Подключён" : "Нет связи";
-  const connectionDotClass = connecting ? "connecting" : failedConnection ? "failed" : connected ? "online" : "";
+  const idleConnectionStatus = connected ? "Подключён" : "Нет связи";
+  const connectionResult = failedConnection ? "Не удалось подключиться" : idleConnectionStatus;
+  const connectionStatus = connecting ? "Подключение…" : connectionResult;
+  const idleDotClass = connected ? "online" : "";
+  const connectionResultClass = failedConnection ? "failed" : idleDotClass;
+  const connectionDotClass = connecting ? "connecting" : connectionResultClass;
+  const serverLabel = connected ? profile.host : "Не подключено";
+  const sidebarConnectionLabel = connecting || failedConnection ? connectionStatus : serverLabel;
+  const idleMetricColor = connectionOnline ? "green" : "red";
+  const idleMetricIcon = connectionOnline ? "✓" : "✕";
   const serverVersions = server?.versions ?? null;
   const libraryVersion = serverVersions?.common_version;
   const serverVersionsDiffer = libraryVersion && serverVersions.script_version !== libraryVersion;
@@ -1232,6 +1241,8 @@ function App() {
   function toggle(name: string) { setSelected(current => { const next = new Set(current); next.has(name) ? next.delete(name) : next.add(name); return next }) }
   const meta = pageMeta[page];
   const displayedNotice = pending ? { kind: "busy", text: "Операция выполняется…" } : notice;
+  const noticeIcon = displayedNotice?.kind === "success" ? "✓" : "!";
+  const lastResultOutput = outputPage === page ? output : "Нет данных для этой страницы";
 
   function showTooltip(target: EventTarget | null) {
     const anchor = target instanceof Element ? target.closest<HTMLElement>("[data-tooltip]") : null;
@@ -1297,7 +1308,7 @@ function App() {
         <button className={`nav-item ${page === "module" ? "active" : ""}`} onClick={() => confirmRemote({ action: "repair-module", title: "Восстановить модуль?", message: "Будут проверены заголовки ядра, DKMS и сервис AmneziaWG." })} disabled={mutationDisabled}><span>⚒</span>Восстановить модуль</button>
         <button className={`nav-item ${page === "restart" ? "active" : ""}`} onClick={() => confirmRemote({ action: "restart", title: "Перезапустить сервис?", message: "Текущие VPN-соединения кратковременно прервутся." })} disabled={mutationDisabled}><span>↯</span>Перезапустить сервис</button>
       </nav>
-      <div className="sidebar-bottom"><button className="nav-item" disabled={busy} onClick={() => setShowSettings(true)}><span>⚙</span> Подключение</button><div className={`connection ${connectionDotClass}`} data-tooltip={failedConnection || undefined} tabIndex={failedConnection ? 0 : undefined}><i />{connecting || failedConnection ? connectionStatus : connected ? profile.host : "Не подключено"}</div></div>
+      <div className="sidebar-bottom"><button className="nav-item" disabled={busy} aria-describedby={failedConnection ? "sidebar-connection" : undefined} onClick={() => setShowSettings(true)}><span>⚙</span> Подключение</button><div id="sidebar-connection" className={`connection ${connectionDotClass}`} data-tooltip={failedConnection || undefined}><i />{sidebarConnectionLabel}</div></div>
     </aside>
 
     <main className="content" inert={modalOpen}>
@@ -1310,7 +1321,7 @@ function App() {
         </div>
       </header>
 
-      {displayedNotice && <output className={`notice ${displayedNotice.kind}`}><span>{busy ? <i className="spinner" aria-hidden="true" /> : displayedNotice.kind === "success" ? "✓" : "!"}</span><strong>{displayedNotice.text}</strong>{!busy && lastCommand && <small>{lastCommand}</small>}</output>}
+      {displayedNotice && <output className={`notice ${displayedNotice.kind}`}><span>{busy ? <i className="spinner" aria-hidden="true" /> : noticeIcon}</span><strong>{displayedNotice.text}</strong>{!busy && lastCommand && <small>{lastCommand}</small>}</output>}
       {recovery && <div className="notice warning recovery-notice" role="alert">
         <span>!</span><strong>Результат команды неизвестен: {recovery.message}. {recovery.checked
           ? "Состояние перечитано. Разрешайте повтор только после того, как убедитесь, что прежняя команда завершилась."
@@ -1331,13 +1342,13 @@ function App() {
         </table></div>
       </section>}
 
-      {page === "overview" ? <>
-        <section className="metrics"><article><span className={`metric-icon ${connecting ? "blue" : connectionOnline ? "green" : "red"}`}>{connecting ? "⟳" : connectionOnline ? "✓" : "✕"}</span><div><small>Состояние</small><strong>{connectionStatus}</strong></div></article><article><span className="metric-icon blue">♙</span><div><small>Всего клиентов</small><strong>{clientsStale ? "—" : clients.length}</strong></div></article><article><span className="metric-icon violet">⌁</span><div><small>Активны сейчас</small><strong>{clientsStale ? "—" : activeCount}</strong></div></article></section>
+      {page === "overview" && <>
+        <section className="metrics"><article><span className={`metric-icon ${connecting ? "blue" : idleMetricColor}`}>{connecting ? "⟳" : idleMetricIcon}</span><div><small>Состояние</small><strong>{connectionStatus}</strong></div></article><article><span className="metric-icon blue">♙</span><div><small>Всего клиентов</small><strong>{clientsStale ? "—" : clients.length}</strong></div></article><article><span className="metric-icon violet">⌁</span><div><small>Активны сейчас</small><strong>{clientsStale ? "—" : activeCount}</strong></div></article></section>
         <section className="overview-grid"><button onClick={() => navigate("check")}><span>✓</span><div><strong>Проверить сервер</strong><small>Сервис, порт, firewall и forwarding</small></div></button><button onClick={() => navigate("stats")}><span>⌁</span><div><strong>Посмотреть статистику</strong><small>Трафик и последние подключения</small></div></button><button onClick={() => navigate("backups")}><span>↻</span><div><strong>Резервные копии</strong><small>Конфиги, ключи и сроки клиентов</small></div></button></section>
         <section className="panel server-card">
           <div className="panel-title"><div><h2>Текущее подключение</h2><p>Параметры активного SSH-сеанса</p></div></div>
           <dl>
-            <div><dt>Сервер</dt><dd>{connecting ? "Подключение…" : connected ? profile.host : "Не подключено"}</dd></div>
+            <div><dt>Сервер</dt><dd>{connecting ? "Подключение…" : serverLabel}</dd></div>
             <div><dt>Пользователь</dt><dd>{profile.user}</dd></div>
             <div><dt>Скрипт</dt><dd className="mono">{profile.scriptPath}</dd></div>
             <div><dt>Версия скрипта</dt><dd>{serverVersions?.script_version ?? (connected ? "Не определена" : "—")}</dd></div>
@@ -1354,7 +1365,8 @@ function App() {
               : "Патч-версии скрипта и библиотеки различаются."}
           </p>}
         </section>
-      </> : page === "clients" ? <>
+      </>}
+      {page === "clients" && <>
         <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions">
           <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={() => confirmRemote({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", clientNames: clients.map(client => client.name), message: "Будут обновлены .conf, QR-коды и vpn:// URI клиентов из текущего списка. Новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>
           {supportsRouteReset && <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={confirmRouteReset}>Сбросить маршруты</button>}
@@ -1399,12 +1411,13 @@ function App() {
             </tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody>
           </table></div>
         </section>
-      </> : page === "stats" ? <section className="panel stats-panel">
+      </>}
+      {page === "stats" && <section className="panel stats-panel">
         <div className="panel-title"><div><h2>Трафик клиентов</h2><p>Данные команды stats --json</p></div></div>
         {statsStale && connected && !isPending("stats") && <output className="notice warning data-warning"><strong>Актуальная статистика недоступна. Нажмите «Обновить».</strong></output>}
         <div className="table-wrap"><table><thead><tr><th>Клиент</th><th>IP</th><th>Получено</th><th>Отправлено</th><th>Последний handshake</th><th>Статус</th></tr></thead><tbody>{stats.length ? stats.map(row => <tr key={row.name}><td><strong>{row.name}</strong></td><td className="mono">{row.ip ?? "—"}</td><td>{bytes(row.rx)}</td><td>{bytes(row.tx)}</td><td>{row.last_handshake ? new Date(row.last_handshake * 1000).toLocaleString("ru-RU") : "Никогда"}</td><td><span className="status">{row.status ?? "Нет данных"}</span></td></tr>) : <tr><td className="empty" colSpan={6}>{isPending("stats") ? "Загружаем статистику…" : "Статистика отсутствует"}</td></tr>}</tbody></table></div>
-      </section>
-      : page === "backups" ? <section className="panel backups-panel">
+      </section>}
+      {page === "backups" && <section className="panel backups-panel">
         <div className="panel-title"><div><h2>Резервные копии</h2><p>Архивы из каталога сервера</p></div>
           <ActionButton className="primary" disabled={mutationDisabled} pending={isPending("backup")} during="Создаём копию…" onClick={createBackup}>Создать копию</ActionButton>
         </div>
@@ -1420,18 +1433,18 @@ function App() {
           </article>;
         }) : backupError ? <div className="inline-error" role="alert"><strong>Не удалось загрузить резервные копии</strong><pre>{backupError}</pre></div>
           : <div className="empty">{isPending("backups") ? "Загружаем резервные копии…" : "Резервные копии не найдены"}</div>}</div>
-      </section>
-      : page === "network" ? <NetworkSettings status={networkStatus} busy={mutationDisabled} supportsBlockRu={supportsBlockRu}
+      </section>}
+      {page === "network" && <NetworkSettings status={networkStatus} busy={mutationDisabled} supportsBlockRu={supportsBlockRu}
         updatingBlock={isPending("block-ru-update")} onChange={confirmNetworkChange}
-        onUpdateBlock={() => perform("block-ru-update", () => applyNetworkChange({ action: "block-ru", blockRuAction: "update" }))} />
-      : page === "check" ? <section className="panel result-panel">
+        onUpdateBlock={() => perform("block-ru-update", () => applyNetworkChange({ action: "block-ru", blockRuAction: "update" }))} />}
+      {page === "check" && <section className="panel result-panel">
         <div className="panel-title"><h2>Состояние сервера</h2></div>
-        {isPending("check") ? <output className="health-grid">Проверяем сервер…</output>
-          : serverHealth ? <ServerHealthDetails health={serverHealth} versions={serverVersions} />
-          : <p className="health-grid">Нет данных о состоянии сервера.</p>}
+        {isPending("check") && <output className="health-grid">Проверяем сервер…</output>}
+        {!isPending("check") && serverHealth && <ServerHealthDetails health={serverHealth} versions={serverVersions} />}
+        {!isPending("check") && !serverHealth && <p className="health-grid">Нет данных о состоянии сервера.</p>}
         {!busy && outputPage === "check" && <details className="health-details"><summary>Вывод проверки</summary><pre>{output}</pre></details>}
-      </section>
-      : <section className="panel result-panel">
+      </section>}
+      {(page === "diagnose" || page === "module" || page === "restart") && <section className="panel result-panel">
         <div className="panel-title">
           <div>
             <h2>Ответ сервера</h2>
@@ -1441,14 +1454,14 @@ function App() {
           </div>
           {busy && <i className="spinner dark" />}
         </div>
-        <pre>{busy ? "Ожидаем ответ сервера…" : outputPage === page ? output : "Нет данных для этой страницы"}</pre>
+        <pre>{busy ? "Ожидаем ответ сервера…" : lastResultOutput}</pre>
       </section>}
     </main>
 
     {showSettings && <div className="modal-backdrop connection-backdrop" inert={!!confirmation}><form className="modal connection-modal" onSubmit={e => { e.preventDefault(); void connect() }}>
       <div className="connection-body">
         <div className="modal-head"><div><p className="eyebrow">SSH</p><h2>Подключение к серверу<button type="button" className={`default-star ${isDefaultProfile ? "filled" : ""}`} disabled={busy || (!isDefaultProfile && !connectionIsSaved)} aria-label={defaultProfileAction} data-tooltip={defaultProfileAction} onClick={toggleDefaultProfile}>{isDefaultProfile ? "★" : "☆"}</button></h2></div>{(connected || connecting) && <button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setShowSettings(false)}>×</button>}</div>
-        {savedProfiles.length > 0 && <div className="profile-picker"><label>Сохранённый профиль
+        {savedProfiles.length > 0 && <div className="profile-picker"><label>Сохранённый профиль{" "}
           <select disabled={busy} value={selectedSavedProfile?.id ?? ""} onChange={e => loadProfile(e.target.value)}>
             <option value="">Выберите сервер</option>
             {savedProfiles.map(item => <option key={item.id} value={item.id}>{item.name} — {item.host}{item.id === defaultProfileId ? " · По умолчанию" : ""}</option>)}
@@ -1475,7 +1488,7 @@ function App() {
 
     {showAdd && <div className="modal-backdrop"><form className="modal small client-name-modal" onSubmit={addClients}>
       <div className="modal-head"><h2>Добавить клиентов</h2><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setShowAdd(false)}>×</button></div>
-      <label>Имена<input autoFocus required disabled={busy} placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">{clientNameHint} Разделяйте имена пробелом или запятой.</span></label>
+      <label>Имена{" "}<input required disabled={busy} placeholder="iphone macbook family" value={newNames} onChange={e => setNewNames(e.target.value)} /><span className="hint">{clientNameHint} Разделяйте имена пробелом или запятой.</span></label>
       {newClientNames.some(name => name.length > 15) && <p className="modal-note">{androidClientNameWarning}</p>}
       <label>Срок действия
         <input disabled={busy} pattern={clientDurationPattern.source} placeholder="Например, 7d" value={expires} onChange={event => setExpires(event.target.value)} aria-invalid={!validAddDuration || undefined} />
@@ -1506,7 +1519,7 @@ function App() {
     {editClient && <div className="modal-backdrop"><form className="modal small" onSubmit={modifyClient}>
       <div className="modal-head"><div><p className="eyebrow">{editClient}</p><h2>Изменить конфигурацию</h2></div><button type="button" className="icon-button" aria-label="Закрыть" onClick={() => setEditClient(null)}>×</button></div>
       <label>Параметр<select disabled={busy} value={editParameter} onChange={e => setEditParameter(e.target.value)}><option>DNS</option><option>Endpoint</option><option>AllowedIPs</option><option>PersistentKeepalive</option></select></label>
-      <label>Новое значение<input disabled={busy} autoFocus required placeholder={editParameter === "DNS" ? "1.1.1.1,1.0.0.1" : editParameter === "PersistentKeepalive" ? "25" : "Значение"} value={editValue} onChange={e => setEditValue(e.target.value)} /></label>
+      <label>Новое значение{" "}<input disabled={busy} required placeholder={editValuePlaceholders.get(editParameter) ?? "Значение"} value={editValue} onChange={e => setEditValue(e.target.value)} /></label>
       <p className="modal-note">После изменения скрипт автоматически обновит QR-код и vpn:// URI.</p>
       {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
       <ActionButton className="primary full" disabled={busy} pending={isPending("modify")} during="Сохраняем…">Сохранить</ActionButton>
@@ -1521,7 +1534,7 @@ function App() {
         <button type="button" className="icon-button" aria-label="Закрыть" disabled={busy} onClick={() => setRenameEditor(null)}>×</button>
       </div>
       <p className="modal-note">SSH: {renameEditor.profile.user}@{renameEditor.profile.host}:{renameEditor.profile.port}</p>
-      <label>Новое имя
+      <label>Новое имя{" "}
         <input required disabled={busy} value={renameEditor.name} onChange={event => setRenameEditor({ ...renameEditor, name: event.target.value })} />
         <span className="hint">Имя должно отличаться от текущего. {clientNameHint}</span>
       </label>
@@ -1537,11 +1550,13 @@ function App() {
       else setClientFiles(null);
     }}>
       <div className="modal-head"><div><p className="eyebrow">{clientFiles.client}</p><h2 id="client-files-title">{qrPreview?.label ?? "Файлы клиента"}</h2></div><button type="button" className="icon-button" aria-label={qrPreview ? "Вернуться к файлам" : "Закрыть"} onClick={() => qrPreview ? setQrPreview(null) : setClientFiles(null)}>×</button></div>
-      {qrPreview ? <div className="qr-preview">
+      {qrPreview && <div className="qr-preview">
         <img src={`data:image/png;base64,${qrPreview.file.base64}`} alt={qrPreview.label} />
         <ActionButton className="secondary" disabled={busy} pending={isPending("save-file", qrPreview.file.name)} during={saveProgress} onClick={() => saveClientFile(qrPreview.file)}>{savedFile?.name === qrPreview.file.name ? "Сохранено" : "Сохранить PNG"}</ActionButton>
-      </div> : filesBusy ? <output className="files-loading"><i className="spinner dark" aria-hidden="true" />Получаем файлы с сервера…</output> : <>
-        {([["conf", "qr"], ["vpnuri", "vpnqr"]] as const).map(([textKind, qrKind]) => {
+      </div>}
+      {!qrPreview && filesBusy && <output className="files-loading"><i className="spinner dark" aria-hidden="true" />Получаем файлы с сервера…</output>}
+      {!qrPreview && !filesBusy && (
+        ([["conf", "qr"], ["vpnuri", "vpnqr"]] as const).map(([textKind, qrKind]) => {
           const textArtifact = clientFiles.artifacts.find(artifact => artifact.kind === textKind);
           const qrArtifact = clientFiles.artifacts.find(artifact => artifact.kind === qrKind);
           const config = textArtifact?.result.status === "fulfilled" ? textArtifact.result.value : null;
@@ -1563,8 +1578,8 @@ function App() {
               {qrArtifact?.result.status === "rejected" && <ClientFileError label={qrArtifact.label} reason={qrArtifact.result.reason} />}
             </section>
           </div>;
-        })}
-      </>}
+        })
+      )}
       {!busy && notice?.kind === "error" && <p className="inline-error">{notice.text}</p>}
       {savedFile && <div className="saved-file"><span>✓</span><div><strong>Файл сохранён</strong><small>{savedFile.path}</small></div><button className="secondary" disabled={busy} onClick={() => revealItemInDir(savedFile.path)}>Показать в Finder</button></div>}
     </dialog>}
