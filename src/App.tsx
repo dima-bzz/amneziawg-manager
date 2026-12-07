@@ -312,6 +312,10 @@ function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChang
   const [port, setPort] = useState("");
   const [exitIp, setExitIp] = useState("");
   const block = status.block;
+  const unavailableExitIp = busy ? "—" : "Не удалось определить";
+  const exitIpLabel = status.exitIp === null ? unavailableExitIp : status.exitIp || unconfiguredExitIpText;
+  const presentRuleLabel = block?.rule_first ? "в приоритете" : "может быть обойдено предыдущими правилами";
+  const ruleLabel = block?.rule ? presentRuleLabel : "отсутствует";
   return <>
     <section className="panel network-panel">
       <div className="panel-title"><div><h2>UDP-порт VPN</h2><p>Порт, указанный в конфигурации сервера</p></div></div>
@@ -321,19 +325,19 @@ function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChang
         {status.portError && <p className="inline-error">{status.portError}</p>}
         <form className="network-form" onSubmit={event => { event.preventDefault(); onChange({ action: "port", listenPort: Number(port) }); }}>
           <label>Новый порт<input disabled={busy} type="number" min="1" max="65535" required value={port} onChange={event => setPort(event.target.value)} /></label>
-          <button className="secondary" disabled={busy}>Изменить порт</button>
+          <button type="submit" className="secondary" disabled={busy}>Изменить порт</button>
         </form>
       </div>
     </section>
     <section className="panel network-panel">
       <div className="panel-title"><div><h2>Адрес выхода</h2><p>Отдельный IPv4, с которого трафик клиентов выходит в интернет</p></div></div>
       <div className="network-panel-body">
-        <p>Текущий адрес: <strong>{status.exitIp === null ? (busy ? "—" : "Не удалось определить") : status.exitIp || unconfiguredExitIpText}</strong></p>
+        <p>Текущий адрес: <strong>{exitIpLabel}</strong></p>
         {status.exitIpOnInterface === false && <p className="inline-error">Настроенный адрес отсутствует на сетевых интерфейсах сервера.</p>}
         <p>Адрес должен быть назначен внешнему интерфейсу сервера.</p>
         <form className="network-form" onSubmit={event => { event.preventDefault(); onChange({ action: "exit-ip", exitIp: exitIp.trim() }); }}>
           <label>IPv4-адрес<input disabled={busy} required placeholder="203.0.113.7" value={exitIp} onChange={event => setExitIp(event.target.value)} /></label>
-          <button className="secondary" disabled={busy || !exitIp.trim()}>Задать адрес</button>
+          <button type="submit" className="secondary" disabled={busy || !exitIp.trim()}>Задать адрес</button>
           {status.exitIp && <button className="secondary" type="button" disabled={busy} onClick={() => onChange({ action: "exit-ip", exitIp: "off" })}>Выключить</button>}
         </form>
       </div>
@@ -341,8 +345,8 @@ function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChang
     {supportsBlockRu && <section className="panel network-panel">
       <div className="panel-title"><div><h2>Доступ к российским IPv4-адресам</h2><p>Запрет исходящего трафика клиентов VPN в российские IPv4-сети</p></div></div>
       <div className="network-panel-body">
-        <p>Запрет: <strong>{block ? (block.in_force ? "Действует" : block.enabled ? "Включён, но не действует" : "Выключен") : "Состояние неизвестно"}</strong></p>
-        {block && <p>Сетей в списке: {block.networks} · Служба: {block.active ? "активна" : "неактивна"} · Правило: {block.rule ? (block.rule_first ? "в приоритете" : "может быть обойдено предыдущими правилами") : "отсутствует"}</p>}
+        <p>Запрет: <strong>{blockStatusText(block)}</strong></p>
+        {block && <p>Сетей в списке: {block.networks} · Служба: {block.active ? "активна" : "неактивна"} · Правило: {ruleLabel}</p>}
         {block?.leftover && <p className="health-warning">Запрет выключен, но на сервере осталось правило или набор сетей.</p>}
         {status.blockError && <p className="inline-error">{status.blockError}</p>}
         <div className="selection-actions">
