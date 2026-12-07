@@ -11,8 +11,48 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  e2e:
+    name: Run E2E tests (${{ matrix.platform }})
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-15, ubuntu-24.04]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright WebKit
+        if: runner.os == 'macOS'
+        run: pnpm exec playwright install webkit
+
+      - name: Install Playwright WebKit and Linux dependencies
+        if: runner.os == 'Linux'
+        run: pnpm exec playwright install --with-deps webkit
+
+      - name: Run Playwright tests
+        run: pnpm test:e2e
+
   build:
     name: Build ${{ matrix.name }}
+    needs: e2e
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 60
 
