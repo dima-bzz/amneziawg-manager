@@ -1,60 +1,8 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-
-const client = { name: "phone", ip: "10.9.9.5", dir: "/root/awg/clients", expires_at: null };
-const versions = { script_version: "6.7.0", common_version: "6.7.0" };
-const config = ["[Interface]", ...Array.from({ length: 28 }, (_, line) => `# Test config line ${line + 1}`)].join("\n");
-const vpnLink = "vpn://fake-test-link";
-const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0c0AAAAASUVORK5CYII=";
-type ClientFileType = "conf" | "vpnuri" | "qr" | "vpnqr";
+import { client, openManager, vpnLink } from "./manager-fixture";
 
 async function openClients(page: Page) {
-  const actions: string[] = [];
-  const fileRequests: { name?: string; dir?: string; fileType: ClientFileType }[] = [];
-  await page.route(/https:\/\/(?:api\.github\.com|raw\.githubusercontent\.com)\//, route => route.abort());
-  await page.exposeFunction("testTauriInvoke", (command: string, args?: {
-    request?: { action: string };
-    client?: string;
-    dir?: string;
-    fileType?: ClientFileType;
-  }) => {
-    if (command === "show_main_window") return null;
-    if (command === "plugin:app|version") return "1.3.0";
-    if (command === "detect_server_version") return versions;
-    if (command === "run_manage" && args?.request) {
-      const { action } = args.request;
-      actions.push(action);
-      if (action === "list") return {
-        success: true, exitCode: 0, stdout: JSON.stringify([client]), stderr: "",
-        displayCommand: "manage list --json", report: null, health: null,
-      };
-    }
-    if (command === "read_client_file" && args?.fileType) {
-      const { client: name, dir, fileType } = args;
-      fileRequests.push({ name, dir, fileType });
-      const extensions = { conf: "conf", vpnuri: "vpnuri", qr: "png", vpnqr: "vpnuri.png" };
-      const text = fileType === "conf" ? config : vpnLink;
-      const image = fileType === "qr" || fileType === "vpnqr";
-      return {
-        name: `${name}.${extensions[fileType]}`,
-        mimeType: image ? "image/png" : "text/plain",
-        base64: image ? png : Buffer.from(text).toString("base64"),
-      };
-    }
-    throw new Error(`Unexpected Tauri command: ${command}`);
-  });
-  await page.addInitScript(() => {
-    const testWindow = window as Window & { testTauriInvoke: (command: string, args?: unknown) => Promise<unknown> };
-    Object.assign(testWindow, {
-      isTauri: true,
-      __TAURI_INTERNALS__: { invoke: testWindow.testTauriInvoke },
-    });
-    localStorage.setItem("amneziawg.profiles", JSON.stringify([{
-      id: "root@vpn.example.test:22", name: "Test VPN", host: "vpn.example.test", port: 22,
-      user: "root", identityFile: "/test/key", useSudo: false, scriptPath: "/root/awg/manage_amneziawg.sh",
-    }]));
-  });
-  await page.goto("/");
-  await expect(page.getByText(versions.script_version, { exact: true }).first()).toBeVisible();
+  const { actions, fileRequests } = await openManager(page);
   await page.getByRole("button", { name: /Клиенты/ }).first().click();
   const row = page.getByRole("row").filter({ hasText: client.name });
   await expect(row.getByRole("button", { name: "Файлы" })).toBeEnabled();
