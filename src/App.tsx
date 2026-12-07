@@ -791,31 +791,33 @@ function App() {
     return perform(target, async () => {
       if (target === "clients") { await refresh(); return }
       if (target === "backups") { await loadBackups(); return }
-      if (target === "network") {
-        const [health, block] = await Promise.all([readNetworkHealth(), supportsBlockRu ? readBlockRu() : null]);
-        setLastCommand([health.command, block?.command].filter(Boolean).join(" · "));
-        if (health.ok && block?.ok !== false) {
-          setNotice({ kind: "success", text: "Настройки сети загружены" });
-        } else if (health.ok || block?.ok) {
-          setNotice({ kind: "warning", text: "Настройки сети загружены частично" });
-        } else {
-          setNotice({ kind: "error", text: "Не удалось загрузить настройки сети" });
-        }
-        return;
-      }
+      if (target === "network") { await loadNetworkSettings(); return }
       if (target === "check") { await checkServer(); return }
-      if (target === "stats") {
-        setStatsStale(true);
-        const result = await run({ action: "stats" });
-        if (!result.success) return;
-        const rows: StatRow[] = JSON.parse(result.stdout);
-        if (!Array.isArray(rows) || rows.some(row => typeof row?.name !== "string")) throw new Error("Сервер вернул некорректную статистику");
-        setStats(rows.map(row => ({ ...row, status: clientStatus(row) })));
-        setStatsStale(false);
-        return;
-      }
+      if (target === "stats") { await loadStats(); return }
       await run({ action: target });
     });
+  }
+
+  async function loadNetworkSettings() {
+    const [health, block] = await Promise.all([readNetworkHealth(), supportsBlockRu ? readBlockRu() : null]);
+    setLastCommand([health.command, block?.command].filter(Boolean).join(" · "));
+    if (health.ok && block?.ok !== false) {
+      setNotice({ kind: "success", text: "Настройки сети загружены" });
+    } else if (health.ok || block?.ok) {
+      setNotice({ kind: "warning", text: "Настройки сети загружены частично" });
+    } else {
+      setNotice({ kind: "error", text: "Не удалось загрузить настройки сети" });
+    }
+  }
+
+  async function loadStats() {
+    setStatsStale(true);
+    const result = await run({ action: "stats" });
+    if (!result.success) return;
+    const rows: StatRow[] = JSON.parse(result.stdout);
+    if (!Array.isArray(rows) || rows.some(row => typeof row?.name !== "string")) throw new Error("Сервер вернул некорректную статистику");
+    setStats(rows.map(row => ({ ...row, status: clientStatus(row) })));
+    setStatsStale(false);
   }
 
   async function readNetworkHealth() {
@@ -881,21 +883,25 @@ function App() {
     if (change.action === "port") {
       if (report?.command === "port") setNetworkStatus(current => ({ ...current, port: report.new }));
       await readNetworkHealth();
-    } else if (change.action === "exit-ip") {
+      return;
+    }
+    if (change.action === "exit-ip") {
       if (result.success && report?.command === "exit-ip") {
         setNetworkStatus(current => ({ ...current, exitIp: report.exit_ip, exitIpOnInterface: report.exit_ip ? true : null }));
       } else {
         await readNetworkHealth();
       }
-    } else if (result.success && report?.command === "block-ru") {
-      setNetworkStatus(current => ({ ...current, block: report, blockError: null }));
-      if (change.blockRuAction === "update") {
-        setNotice(report.changed ? { kind: "success", text: "Список сетей обновлён" } : { kind: "warning", text: "Свежий список не получен. Фактическое состояние запрета показано ниже." });
-      } else if (report.enabled && !report.in_force) {
-        setNotice({ kind: "warning", text: "Запрет включён, но сейчас не действует" });
-      }
-    } else {
+      return;
+    }
+    if (!result.success || report?.command !== "block-ru") {
       await readBlockRu();
+      return;
+    }
+    setNetworkStatus(current => ({ ...current, block: report, blockError: null }));
+    if (change.blockRuAction === "update") {
+      setNotice(report.changed ? { kind: "success", text: "Список сетей обновлён" } : { kind: "warning", text: "Свежий список не получен. Фактическое состояние запрета показано ниже." });
+    } else if (report.enabled && !report.in_force) {
+      setNotice({ kind: "warning", text: "Запрет включён, но сейчас не действует" });
     }
   }
 
