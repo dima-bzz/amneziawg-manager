@@ -2,7 +2,7 @@ import { type ButtonHTMLAttributes, type SubmitEvent, useEffect, useMemo, useRef
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import "./App.css";
 
 type Profile = { host: string; port: number; user: string; identityFile: string; privateKey: string; useSudo: boolean; scriptPath: string };
@@ -32,6 +32,7 @@ type ManageReport = {
 };
 type Result = { success: boolean; exitCode: number; stdout: string; stderr: string; displayCommand: string; report: ManageReport | null; health: ServerHealth | null };
 type ServerVersions = { script_version: string; common_version: string | null };
+type LibraryRelease = { version: string; url: string };
 type ServerHealth = {
   service: { unit: string; active: boolean };
   interface: { name: string; present: boolean; mtu: number | null; addresses: string[] };
@@ -128,11 +129,28 @@ function clientStatus(client: ClientStatus): string {
 }
 
 function supportsVersion(versions: ServerVersions | null, major: number, minor: number, patch = 0): boolean {
-  if (!versions) return false;
-  const [installedMajor, installedMinor, installedPatch] = versions.script_version.split(".").map(Number);
+  return versions !== null && versionAtLeast(versions.script_version, major, minor, patch);
+}
+
+function versionAtLeast(version: string, major: number, minor: number, patch: number): boolean {
+  const [installedMajor, installedMinor, installedPatch] = version.split(".").map(Number);
   if (installedMajor !== major) return installedMajor > major;
   if (installedMinor !== minor) return installedMinor > minor;
   return installedPatch >= patch;
+}
+
+async function fetchLibraryRelease(signal: AbortSignal): Promise<LibraryRelease | null> {
+  const repository = "bivlked/amneziawg-installer";
+  const release = await fetch(`https://api.github.com/repos/${repository}/releases/latest`, { signal });
+  if (!release.ok) return null;
+  const data = await release.json();
+  const tag = data?.tag_name;
+  if (typeof tag !== "string" || !/^v\d+\.\d+\.\d+$/.test(tag)) return null;
+
+  const library = await fetch(`https://raw.githubusercontent.com/${repository}/${tag}/awg_common.sh`, { signal });
+  if (!library.ok) return null;
+  const version = (await library.text()).match(/^AWG_COMMON_VERSION="(\d+\.\d+\.\d+)"\r?$/m)?.[1];
+  return version ? { version, url: `https://github.com/${repository}/releases/tag/${tag}` } : null;
 }
 
 function isSavedProfile(value: unknown): value is SavedProfile {
@@ -455,6 +473,26 @@ function App() {
   const connectionStatus = connecting ? "Подключение…" : failedConnection ? "Не удалось подключиться" : connected ? "Подключён" : "Нет связи";
   const connectionDotClass = connecting ? "connecting" : failedConnection ? "failed" : connected ? "online" : "";
   const serverVersions = server?.versions ?? null;
+  const libraryVersion = serverVersions?.common_version;
+  const hasLibraryVersion = Boolean(libraryVersion);
+  const [libraryRelease, setLibraryRelease] = useState<LibraryRelease | null>(null);
+  useEffect(() => {
+    if (!hasLibraryVersion) return;
+    const request = new AbortController();
+    const timeout = window.setTimeout(() => request.abort(), 8000);
+    void fetchLibraryRelease(request.signal).then(release => {
+      if (!request.signal.aborted) setLibraryRelease(release);
+    }).catch(() => {
+      // The installed version remains available without access to GitHub.
+    }).finally(() => window.clearTimeout(timeout));
+    return () => {
+      window.clearTimeout(timeout);
+      request.abort();
+    };
+  }, [hasLibraryVersion]);
+  const libraryUpdate = libraryVersion && libraryRelease &&
+    !versionAtLeast(libraryVersion, ...libraryRelease.version.split(".").map(Number) as [number, number, number])
+    ? libraryRelease : null;
   const hasDefaultPresharedKey = supportsVersion(serverVersions, 6, 3);
   const usePresharedKey = psk ?? hasDefaultPresharedKey;
   const supportsExpiry = supportsVersion(serverVersions, 6, 4);
@@ -1213,7 +1251,21 @@ function App() {
       {page === "overview" ? <>
         <section className="metrics"><article><span className={`metric-icon ${connecting ? "blue" : connectionOnline ? "green" : "red"}`}>{connecting ? "⟳" : connectionOnline ? "✓" : "✕"}</span><div><small>Состояние</small><strong>{connectionStatus}</strong></div></article><article><span className="metric-icon blue">♙</span><div><small>Всего клиентов</small><strong>{clientsStale ? "—" : clients.length}</strong></div></article><article><span className="metric-icon violet">⌁</span><div><small>Активны сейчас</small><strong>{clientsStale ? "—" : activeCount}</strong></div></article></section>
         <section className="overview-grid"><button onClick={() => navigate("check")}><span>✓</span><div><strong>Проверить сервер</strong><small>Сервис, порт, firewall и forwarding</small></div></button><button onClick={() => navigate("stats")}><span>⌁</span><div><strong>Посмотреть статистику</strong><small>Трафик и последние подключения</small></div></button><button onClick={() => navigate("backups")}><span>↻</span><div><strong>Резервные копии</strong><small>Конфиги, ключи и сроки клиентов</small></div></button></section>
-        <section className="panel server-card"><div className="panel-title"><div><h2>Текущее подключение</h2><p>Параметры активного SSH-сеанса</p></div></div><dl><div><dt>Сервер</dt><dd>{connecting ? "Подключение…" : connected ? profile.host : "Не подключено"}</dd></div><div><dt>Пользователь</dt><dd>{profile.user}</dd></div><div><dt>Скрипт</dt><dd className="mono">{profile.scriptPath}</dd></div><div><dt>Версия скрипта</dt><dd>{serverVersions?.script_version ?? (connected ? "Не определена" : "—")}</dd></div>{serverVersions?.common_version && <div><dt>Версия библиотеки</dt><dd>{serverVersions.common_version}</dd></div>}</dl></section>
+        <section className="panel server-card">
+          <div className="panel-title"><div><h2>Текущее подключение</h2><p>Параметры активного SSH-сеанса</p></div></div>
+          <dl>
+            <div><dt>Сервер</dt><dd>{connecting ? "Подключение…" : connected ? profile.host : "Не подключено"}</dd></div>
+            <div><dt>Пользователь</dt><dd>{profile.user}</dd></div>
+            <div><dt>Скрипт</dt><dd className="mono">{profile.scriptPath}</dd></div>
+            <div><dt>Версия скрипта</dt><dd>{serverVersions?.script_version ?? (connected ? "Не определена" : "—")}</dd></div>
+            {libraryVersion && <div><dt>Версия библиотеки</dt><dd>
+              {libraryVersion}
+              {libraryUpdate && <> · <button type="button" className="library-update-link" onClick={() => {
+                void openUrl(libraryUpdate.url).catch(() => setNotice({ kind: "error", text: "Не удалось открыть страницу релиза" }));
+              }}>Доступна {libraryUpdate.version}</button></>}
+            </dd></div>}
+          </dl>
+        </section>
       </> : page === "clients" ? <>
         <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions">
           <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={() => confirmRemote({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", clientNames: clients.map(client => client.name), message: "Будут обновлены .conf, QR-коды и vpn:// URI клиентов из текущего списка. Новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>

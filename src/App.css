@@ -129,6 +129,7 @@ button[aria-busy="true"] { cursor: default; opacity: .9; }
   white-space: nowrap;
 }
 .client-edit-menu button:enabled:hover { background: #f0f2f4; }
+.library-update-link { padding: 0; border: 0; color: #6254c7; background: transparent; font: inherit; text-decoration: underline; }
 .clients-panel .status,
 .client-expiry-heading { white-space: nowrap; }
 .health-grid {
