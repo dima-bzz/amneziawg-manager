@@ -3,15 +3,17 @@ import { expect, type Page } from "@playwright/test";
 export const client = { name: "phone", ip: "10.9.9.5", dir: "/root/awg/clients", expires_at: null };
 export const vpnLink = "vpn://fake-test-link";
 export const backup = { name: "awg_backup_test.tar.gz", path: "/root/awg/backups/awg_backup_test.tar.gz", size: 2048, modifiedAt: 1760000000 };
+export const createdBackup = { ...backup, name: "awg_backup_created.tar.gz", path: "/root/awg/backups/awg_backup_created.tar.gz" };
 
 export const config = ["[Interface]", ...Array.from({ length: 28 }, (_, line) => `# Test config line ${line + 1}`)].join("\n");
 export const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0c0AAAAASUVORK5CYII=";
 export const backupBytes = [31, 139, 8, 0, 0, 255];
 const block = { enabled: false, in_force: false, networks: 123, leftover: true };
+const activeBlock = { enabled: true, in_force: true, networks: 123, leftover: false, active: true, rule: true, rule_first: true };
 const extensions = { conf: "conf", vpnuri: "vpnuri", qr: "png", vpnqr: "vpnuri.png" };
 type ClientFileType = keyof typeof extensions;
 type ManageRequest = { action: string; json?: boolean; blockRuAction?: string; [key: string]: unknown };
-type InvokeArgs = { request?: ManageRequest; client?: string; dir?: string; fileType?: ClientFileType; path?: string; options?: { defaultPath?: string }; text?: string };
+type InvokeArgs = { request?: ManageRequest; client?: string; dir?: string; fileType?: ClientFileType; path?: string; options?: { defaultPath?: string }; text?: string; profile?: { host: string } };
 type ManagerOptions = {
   legacyList?: boolean;
   backupError?: string;
@@ -20,6 +22,9 @@ type ManagerOptions = {
   missingFile?: ClientFileType;
   partialAdd?: boolean;
   blockEnabled?: boolean;
+  failedProfile?: boolean;
+  restoreError?: boolean;
+  secondClient?: boolean;
   beforeManage?: (request: ManageRequest) => Promise<void>;
 };
 
@@ -38,12 +43,12 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
   const clipboard: string[] = [];
   const savedFiles: { path: string; bytes: number[] }[] = [];
   const saveDialogs: string[] = [];
+  const connectionHosts: (string | undefined)[] = [];
   let backups = [backup];
-  let clients = [client];
+  let clients = options.secondClient ? [client, { ...client, name: "tablet", ip: "10.9.9.6" }] : [client];
   let listenPort = 51820;
-  const blockStatus = options.blockEnabled
-    ? { enabled: true, in_force: true, networks: 123, leftover: false, active: true, rule: true, rule_first: true }
-    : { ...block, active: false, rule: false, rule_first: false };
+  let exitIp: string | null = "203.0.113.7";
+  let blockStatus = options.blockEnabled ? activeBlock : { ...block, active: false, rule: false, rule_first: false };
 
   await page.route("https://api.github.com/repos/bivlked/amneziawg-installer/releases/latest", route =>
     route.fulfill({ json: { tag_name: "v6.8.0" }, headers: { "Access-Control-Allow-Origin": "*" } }));
@@ -91,6 +96,10 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
       }
       switch (action) {
         case "list":
+          connectionHosts.push(args.profile?.host);
+          if (options.failedProfile && args.profile?.host === "unreachable.example.test") {
+            return managementResult(action, "", { success: false, exitCode: 255, stderr: "Connection refused" });
+          }
           return managementResult("list --json", JSON.stringify(options.legacyList ? [{ name: client.name, ip: client.ip }] : clients));
         case "list-text":
           return managementResult(action, "phone | 10.9.9.5 | Активен [осталось 7d]\n");
@@ -105,14 +114,18 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
               port: { number: listenPort, listening: true, source: "listen_port" },
               module: { loaded: true, version: "2.0.0" }, clients: { total: 1 },
               firewall: { ufw_active: false, port_allowed: false }, block_ru: blockStatus,
-              protocol: "awg2", endpoint: "vpn.example.test", exit_ip: "203.0.113.7", exit_ip_on_interface: true,
+              protocol: "awg2", endpoint: "vpn.example.test", exit_ip: exitIp, exit_ip_on_interface: exitIp ? true : null,
             },
           });
-        case "block-ru":
-          if (request.blockRuAction !== "status" && request.blockRuAction !== "update") break;
-          return managementResult(`block-ru ${request.blockRuAction} --json`, "Test block-ru status", {
-            report: { ok: true, network: { command: "block-ru", ...blockStatus, changed: false } },
+        case "block-ru": {
+          const blockAction = request.blockRuAction;
+          if (!blockAction) break;
+          if (blockAction === "on") blockStatus = activeBlock;
+          if (blockAction === "off") blockStatus = { enabled: false, in_force: false, networks: 0, leftover: false, active: false, rule: false, rule_first: false };
+          return managementResult(`block-ru ${blockAction} --json`, "Test block-ru status", {
+            report: { ok: true, network: { command: "block-ru", ...blockStatus, changed: blockAction === "on" || blockAction === "off" } },
           });
+        }
         case "diagnose":
           return managementResult(action, "Test diagnostic output");
         case "restart":
@@ -135,6 +148,14 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
         }
         case "modify":
           return managementResult(action, "Client updated", { report: { ok: true } });
+        case "remove": {
+          if (!Array.isArray(request.clientNames)) break;
+          const names: string[] = request.clientNames;
+          clients = clients.filter(item => !names.includes(item.name));
+          return managementResult(action, "Clients removed", {
+            report: { ok: true, results: names.map(name => ({ name, status: "removed" })) },
+          });
+        }
         case "regen":
           if (!Array.isArray(request.clientNames)) break;
           return managementResult(action, "Clients regenerated", {
@@ -142,8 +163,20 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
           });
         case "expiry":
           return managementResult(action, "Client expiry", { report: { ok: true, expires_at: null, expires_at_error: null } });
+        case "backup":
+          backups = [...backups, createdBackup];
+          return managementResult(action, "Backup created", { report: { ok: true } });
         case "restore":
+          if (options.restoreError) return managementResult(action, "Backup restore failed", {
+            success: false, exitCode: 1,
+            report: { ok: false, error: "Test restore failed", results: [], applied: false, rolled_back: true, rollback_complete: true },
+          });
           return managementResult(action, "Backup restored", { report: { ok: true, applied: true } });
+        case "exit-ip":
+          exitIp = request.exitIp === "off" ? null : String(request.exitIp);
+          return managementResult(action, "Exit IP updated", {
+            report: { ok: true, network: { command: "exit-ip", exit_ip: exitIp ?? "", changed: true } },
+          });
         case "port": {
           const old = listenPort;
           listenPort = Number(request.listenPort);
@@ -167,7 +200,7 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
     }
     throw new Error(`Unexpected Tauri command: ${command} ${args?.request?.action ?? ""}`);
   });
-  await page.addInitScript(() => {
+  await page.addInitScript(({ failedProfile }) => {
     const testWindow = window as Window & { testTauriInvoke: (command: string, args?: unknown, options?: unknown) => Promise<unknown> };
     Object.assign(testWindow, {
       isTauri: true,
@@ -179,12 +212,18 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText: (text: string) => testWindow.testTauriInvoke("test:clipboard", { text }) },
     });
-    localStorage.setItem("amneziawg.profiles", JSON.stringify([{
+    const primary = {
       id: "root@vpn.example.test:22", name: "Test VPN", host: "vpn.example.test", port: 22,
       user: "root", identityFile: "/test/key", useSudo: false, scriptPath: "/root/awg/manage_amneziawg.sh",
-    }]));
-  });
+    };
+    const profiles = [primary];
+    if (failedProfile) {
+      profiles.push({ ...primary, name: "Unavailable VPN", host: "unreachable.example.test", id: "root@unreachable.example.test:22" });
+      localStorage.setItem("amneziawg.defaultProfile", primary.id);
+    }
+    localStorage.setItem("amneziawg.profiles", JSON.stringify(profiles));
+  }, { failedProfile: options.failedProfile ?? false });
   await page.goto("/");
   await expect(page.getByText(versions.script_version, { exact: true }).first()).toBeVisible();
-  return { actions, requests, fileRequests, deletedBackups, clipboard, savedFiles, saveDialogs };
+  return { actions, requests, fileRequests, deletedBackups, clipboard, savedFiles, saveDialogs, connectionHosts };
 }

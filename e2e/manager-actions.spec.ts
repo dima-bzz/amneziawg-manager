@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { backup, backupBytes, client, config, openManager, png, vpnLink } from "./manager-fixture";
+import { backup, backupBytes, client, config, createdBackup, openManager, png, vpnLink } from "./manager-fixture";
 
 async function openClientRow(page: Page) {
   await page.getByRole("button", { name: /Клиенты$/ }).first().click();
@@ -175,4 +175,94 @@ test("block-ru update warns when no new list arrives and keeps the active status
   await expect(page.getByText("Действует", { exact: true })).toBeVisible();
   await expect(page.getByText(/Сетей в списке: 123.*Правило: в приоритете/)).toBeVisible();
   expect(requests).toContainEqual(expect.objectContaining({ action: "block-ru", blockRuAction: "update", json: true }));
+});
+
+test("failed SSH profile switch keeps the previous server active", async ({ page }) => {
+  const { connectionHosts } = await openManager(page, { failedProfile: true });
+  await page.getByRole("button", { name: /Подключение$/ }).click();
+  const form = page.locator(".connection-modal");
+  await form.getByLabel("Сохранённый профиль").selectOption("root@unreachable.example.test:22");
+  await form.getByRole("button", { name: "Подключиться" }).click();
+  await expect(form.getByRole("alert")).toContainText("Активный сервер: root@vpn.example.test:22");
+  await form.getByRole("button", { name: "Закрыть" }).click();
+  await expect(page.locator(".server-card").getByText("vpn.example.test", { exact: true })).toBeVisible();
+  await openClientRow(page);
+  expect(connectionHosts).toEqual(["vpn.example.test", "unreachable.example.test", "vpn.example.test"]);
+});
+
+test("removing selected clients requires confirmation and leaves other clients in the list", async ({ page }) => {
+  const { requests } = await openManager(page, { secondClient: true });
+  const row = await openClientRow(page);
+  await row.getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Удалить", exact: true }).click();
+  const confirmation = page.getByRole("alertdialog");
+  await expect(confirmation).toContainText("Клиенты: phone");
+  expect(requests.some(request => request.action === "remove")).toBe(false);
+  await confirmation.getByRole("button", { name: "Продолжить" }).click();
+  await expect(row.getByRole("button", { name: "Файлы" })).toHaveCount(0);
+  await expect(row.getByRole("cell", { name: "Удалён", exact: true })).toBeVisible();
+  await expect(page.getByRole("row").filter({ hasText: "tablet" }).getByRole("button", { name: "Файлы" })).toBeEnabled();
+  expect(requests).toContainEqual(expect.objectContaining({ action: "remove", clientNames: [client.name], json: true }));
+});
+
+test("creating a backup refreshes the archive list", async ({ page }) => {
+  const { requests } = await openManager(page);
+  await page.getByRole("button", { name: /Резервные копии$/ }).first().click();
+  await expect(page.getByText(backup.name, { exact: true })).toBeVisible();
+  await expect(page.getByText(createdBackup.name, { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Создать копию" }).click();
+  await expect(page.getByText(createdBackup.name, { exact: true })).toBeVisible();
+  expect(requests).toContainEqual(expect.objectContaining({ action: "backup", json: true }));
+});
+
+test("failed restore shows the rollback and keeps the archive available", async ({ page }) => {
+  const { requests } = await openManager(page, { restoreError: true });
+  await page.getByRole("button", { name: /Резервные копии$/ }).first().click();
+  const archive = page.locator(".backup-list article").filter({ hasText: backup.name });
+  await archive.getByRole("button", { name: "Восстановить" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Продолжить" }).click();
+  await expect(page.getByText(/Test restore failed.*Откат выполнен полностью/)).toBeVisible();
+  await expect(archive.getByRole("button", { name: "Восстановить" })).toBeEnabled();
+  expect(requests).toContainEqual(expect.objectContaining({ action: "restore", backupPath: backup.path }));
+});
+
+test("exit IP changes and clearing it both require confirmation", async ({ page }) => {
+  const { requests } = await openManager(page);
+  await page.getByRole("button", { name: /Настройки сети$/ }).first().click();
+  const address = page.locator(".network-panel").filter({ has: page.getByRole("heading", { name: "Адрес выхода", exact: true }) });
+  await expect(address.getByText("203.0.113.7", { exact: true })).toBeVisible();
+  await address.getByLabel("IPv4-адрес").fill("203.0.113.9");
+  await address.getByRole("button", { name: "Задать адрес" }).click();
+  const confirmation = page.getByRole("alertdialog");
+  await expect(confirmation.getByRole("heading", { name: /203\.0\.113\.9/ })).toBeVisible();
+  expect(requests.some(request => request.action === "exit-ip")).toBe(false);
+  await confirmation.getByRole("button", { name: "Продолжить" }).click();
+  await expect(address.getByText("203.0.113.9", { exact: true })).toBeVisible();
+  await address.getByRole("button", { name: "Выключить", exact: true }).click();
+  await expect(confirmation.getByRole("heading", { name: "Выключить отдельный адрес выхода?" })).toBeVisible();
+  await confirmation.getByRole("button", { name: "Продолжить" }).click();
+  await expect(address.getByRole("button", { name: "Выключить", exact: true })).toHaveCount(0);
+  expect(requests.filter(request => request.action === "exit-ip")).toEqual([
+    expect.objectContaining({ action: "exit-ip", exitIp: "203.0.113.9" }),
+    expect.objectContaining({ action: "exit-ip", exitIp: "off" }),
+  ]);
+});
+
+test("enabling and disabling block-ru updates the network settings after confirmation", async ({ page }) => {
+  const { requests } = await openManager(page);
+  await page.getByRole("button", { name: /Настройки сети$/ }).first().click();
+  const enable = page.getByRole("button", { name: "Включить запрет" });
+  await enable.click();
+  const confirmation = page.getByRole("alertdialog");
+  await expect(confirmation.getByRole("heading", { name: /Запретить выход/ })).toBeVisible();
+  expect(requests.filter(request => request.action === "block-ru").map(request => request.blockRuAction)).toEqual(["status"]);
+  await confirmation.getByRole("button", { name: "Продолжить" }).click();
+  await expect(page.getByText("Действует", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Снять запрет" }).click();
+  await expect(confirmation.getByRole("heading", { name: /Снять запрет/ })).toBeVisible();
+  await confirmation.getByRole("button", { name: "Продолжить" }).click();
+  await expect(enable).toBeEnabled();
+  await expect(page.getByText("Выключен", { exact: true })).toBeVisible();
+  await expect(page.getByText(/осталось правило или набор сетей/)).toHaveCount(0);
+  expect(requests.filter(request => request.action === "block-ru").map(request => request.blockRuAction)).toEqual(["status", "on", "off"]);
 });
