@@ -172,7 +172,7 @@ function sshErrorText(error: unknown): string {
 }
 
 function isUncertainResult(error: unknown): boolean {
-  return /^(?:SSH_TIMEOUT|SSH_CONNECTION_LOST|MANAGE_REPORT_UNKNOWN):/.test(String(error));
+  return /^(?:SSH_TIMEOUT|SSH_CONNECTION_LOST|MANAGE_REPORT_UNKNOWN):/.test(error instanceof Error ? error.message : String(error));
 }
 
 function formatOutput(result: Result): string {
@@ -583,7 +583,7 @@ function App() {
     try {
       const received = await invoke<Result>("run_manage", { profile: targetProfile, request: { ...request, json } });
       if (scope && (received.exitCode === 255 || received.exitCode === -1)) {
-        throw `SSH_CONNECTION_LOST: ${received.stderr.trim() || "Не получен статус команды на сервере"}`;
+        throw new Error(`SSH_CONNECTION_LOST: ${received.stderr.trim() || "Не получен статус команды на сервере"}`);
       }
       const report = received.report;
       const rename = report?.rename;
@@ -593,7 +593,7 @@ function App() {
       );
       if (scope && json && (!report || incompleteReport)) {
         setLastCommand(received.displayCommand);
-        throw "MANAGE_REPORT_UNKNOWN: сервер не вернул полный отчёт об операции";
+        throw new Error("MANAGE_REPORT_UNKNOWN: сервер не вернул полный отчёт об операции");
       }
       const result = { ...received, success: received.success && (!json || received.report?.ok === true) };
       if (targetProfile === profile && (result.success || result.health)) setFailedConnection("");
