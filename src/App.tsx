@@ -187,8 +187,7 @@ const operationStatuses = new Map([
   ["regenerated", "Файлы перевыпущены"], ["invalid_name", "Недопустимое имя"], ["error", "Ошибка"],
 ]);
 
-function describeOperation(result: Result, expectsJson: boolean): string {
-  if (result.health) return result.success ? "Проверка завершена: проблем не обнаружено" : "Проверка завершена: обнаружены проблемы";
+function describeNetworkOperation(result: Result): string | undefined {
   const network = result.report?.network;
   if (network?.command === "port") {
     if (network.changed && !result.success) return `UDP-порт уже изменён на ${network.new}, но не все конфиги перевыпущены. С ошибкой: ${network.failed ?? "неизвестно"}.`;
@@ -198,6 +197,46 @@ function describeOperation(result: Result, expectsJson: boolean): string {
   if (network?.command === "exit-ip" && result.success) {
     return network.exit_ip ? `Адрес выхода: ${network.exit_ip}.` : "Отдельный адрес выхода выключен.";
   }
+}
+
+type ManageRequest = { action: string } & Record<string, unknown>;
+
+function recoveryScope(request: ManageRequest) {
+  if (request.action === "restore") return "restore";
+  if (request.action === "backup") return "backups";
+  if (networkActions.has(request.action)) return "network";
+  if (request.action === "restart" || request.action === "repair-module") return "check";
+  if (clientChangeActions.has(request.action) && (request.action !== "expiry" || request.expiryAction)) return "clients";
+  return null;
+}
+
+function manageOutputPage(action: string) {
+  if (action === "repair-module") return "module";
+  return action === "check" || action === "diagnose" || action === "restart" ? action : null;
+}
+
+function hasIncompleteReport(result: Result, request: ManageRequest): boolean {
+  const report = result.report;
+  if (!report) return true;
+  if (!report.ok) return false;
+  if (networkActions.has(request.action)) return !report.network;
+  if (request.action !== "rename") return false;
+  const rename = report.rename;
+  return !result.success || !rename || rename.old !== request.client || rename.new !== request.newName;
+}
+
+function describeRollback(report: Result["report"]): string | undefined {
+  if (report?.rolled_back === false) return "Откат не выполнялся";
+  if (!report?.rolled_back) return undefined;
+  if (report.rollback_complete === false) return "Откат неполный";
+  if (report.rollback_complete === true) return "Откат выполнен полностью";
+  return "Откат выполнен, его полнота неизвестна";
+}
+
+function describeOperation(result: Result, expectsJson: boolean): string {
+  if (result.health) return result.success ? "Проверка завершена: проблем не обнаружено" : "Проверка завершена: обнаружены проблемы";
+  const networkMessage = describeNetworkOperation(result);
+  if (networkMessage) return networkMessage;
   const rename = result.report?.rename;
   if (result.success && rename) return `Клиент переименован: ${rename.old} → ${rename.new}`;
   if (result.success) return "Операция успешно выполнена";
@@ -205,13 +244,8 @@ function describeOperation(result: Result, expectsJson: boolean): string {
   const messages = [report?.error || (expectsJson && !report
     ? `Нет JSON-отчёта от сервера (код ${result.exitCode})`
     : `Ошибка выполнения, код ${result.exitCode}`)];
-  if (report?.rolled_back === true) {
-    if (report.rollback_complete === false) messages.push("Откат неполный");
-    else if (report.rollback_complete === true) messages.push("Откат выполнен полностью");
-    else messages.push("Откат выполнен, его полнота неизвестна");
-  } else if (report?.rolled_back === false) {
-    messages.push("Откат не выполнялся");
-  }
+  const rollbackMessage = describeRollback(report);
+  if (rollbackMessage) messages.push(rollbackMessage);
   if (report?.applied === false && report.results.some(row => row.status === "created" || row.status === "removed")) {
     messages.push("Изменения не применены к работающему интерфейсу");
   }
@@ -593,30 +627,19 @@ function App() {
     setExpiryEditor(null);
   }
 
-  async function run(request: { action: string } & Record<string, unknown>, options: { profile?: Profile; json?: boolean } = {}): Promise<Result> {
+  async function run(request: ManageRequest, options: { profile?: Profile; json?: boolean } = {}): Promise<Result> {
     const targetProfile = options.profile ?? profile;
     const json = options.json ?? (supportsVersion(serverVersions, 5, 21) && jsonResultActions.has(request.action));
-    const scope = request.action === "restore" ? "restore" : request.action === "backup" ? "backups" :
-      networkActions.has(request.action) ? "network" :
-      request.action === "restart" || request.action === "repair-module" ? "check" :
-      clientChangeActions.has(request.action) && (request.action !== "expiry" || request.expiryAction) ? "clients" : null;
+    const scope = recoveryScope(request);
     if (scope && recoveries[serverAddress(targetProfile)]) throw new Error("Сначала перечитайте состояние сервера");
-    const resultPage = request.action === "repair-module" ? "module" :
-      request.action === "check" || request.action === "diagnose" || request.action === "restart" ? request.action : null;
-    setOutputPage(resultPage);
+    setOutputPage(manageOutputPage(request.action));
     setOperationResults([]);
     try {
       const received = await invoke<Result>("run_manage", { profile: targetProfile, request: { ...request, json } });
       if (scope && (received.exitCode === 255 || received.exitCode === -1)) {
         throw new Error(`SSH_CONNECTION_LOST: ${received.stderr.trim() || "Не получен статус команды на сервере"}`);
       }
-      const report = received.report;
-      const rename = report?.rename;
-      const incompleteReport = report?.ok && (
-        (scope === "network" && !report.network) ||
-        (request.action === "rename" && (!received.success || !rename || rename.old !== request.client || rename.new !== request.newName))
-      );
-      if (scope && json && (!report || incompleteReport)) {
+      if (scope && json && hasIncompleteReport(received, request)) {
         setLastCommand(received.displayCommand);
         throw new Error("MANAGE_REPORT_UNKNOWN: сервер не вернул полный отчёт об операции");
       }
