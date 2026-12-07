@@ -125,6 +125,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build application
+        id: build_application
         env:
           APPLE_SIGNING_IDENTITY: "-"
         run: pnpm tauri build ${{ matrix.args }}
@@ -137,22 +138,28 @@ jobs:
           bash .github/scripts/smoke-test-dmg.sh "${dmg[0]}"
 
       - name: Install Linux smoke test tools
+        id: linux_smoke_tools
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y xvfb xauth xdotool openssh-client
+        run: sudo apt-get install -y xvfb xauth xdotool openssh-client dbus libgl1-mesa-dri
 
-      - name: Smoke test DEB and AppImage on Ubuntu
+      - name: Smoke test AppImage on Ubuntu
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          deb=(src-tauri/target/release/bundle/deb/*.deb)
           appimage=(src-tauri/target/release/bundle/appimage/*.AppImage)
           chmod +x "${appimage[0]}"
-          xvfb-run -a bash .github/scripts/smoke-test-linux.sh "${appimage[0]}" --appimage-extract-and-run
+          xvfb-run -a dbus-run-session -- bash .github/scripts/smoke-test-linux.sh "${appimage[0]}" --appimage-extract-and-run
+
+      - name: Smoke test DEB on Ubuntu
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.linux_smoke_tools.outcome == 'success' }}
+        shell: bash
+        run: |
+          deb=(src-tauri/target/release/bundle/deb/*.deb)
           sudo apt-get install -y "./${deb[0]}"
-          xvfb-run -a bash .github/scripts/smoke-test-linux.sh "$(command -v amneziawg-manager)"
+          xvfb-run -a dbus-run-session -- bash .github/scripts/smoke-test-linux.sh "$(command -v amneziawg-manager)"
 
       - name: Smoke test RPM on Fedora
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build_application.outcome == 'success' }}
         shell: bash
         run: |
           rpm=(src-tauri/target/release/bundle/rpm/*.rpm)

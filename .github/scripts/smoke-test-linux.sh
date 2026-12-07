@@ -12,7 +12,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Xvfb does not provide a GPU or a desktop accessibility bus.
 HOME="$workdir" XDG_CONFIG_HOME="$workdir/config" XDG_DATA_HOME="$workdir/data" \
+  GDK_BACKEND=x11 WEBKIT_DISABLE_DMABUF_RENDERER=1 LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 \
   "$@" >"$workdir/app.log" 2>&1 &
 pid=$!
 
@@ -29,4 +31,8 @@ done
 
 echo "AmneziaWG Manager did not open a window" >&2
 cat "$workdir/app.log" >&2
+echo "Visible X11 windows:" >&2
+while IFS= read -r window; do
+  xdotool getwindowname "$window" >&2 || true
+done < <(xdotool search --onlyvisible --name '.*' || true)
 exit 1

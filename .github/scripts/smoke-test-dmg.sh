@@ -24,7 +24,7 @@ mounted=true
 app="$mountpoint/AmneziaWG Manager.app"
 executable=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
 binary="$app/Contents/MacOS/$executable"
-lipo -verify_arch arm64 x86_64 "$binary"
+lipo "$binary" -verify_arch arm64 x86_64
 
 "$binary" >"$workdir/app.log" 2>&1 &
 pid=$!
