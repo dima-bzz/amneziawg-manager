@@ -168,6 +168,7 @@ test("client search matches names and addresses, and columns sort the filtered t
 });
 
 test("client search and sort survive refresh and adding clients", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   let pendingRefresh: Promise<void> | undefined;
   const { requests } = await openManager(page, {
     clientRows: [
@@ -197,6 +198,11 @@ test("client search and sort survive refresh and adding clients", async ({ page 
     await page.getByRole("button", { name: /Обновить$/ }).first().click();
     await expect.poll(() => requests.filter(request => request.action === "list").length).toBe(listCount + 1);
     await expect(searchButton).toBeDisabled();
+    const spinner = page.locator(".header-actions .button-spinner");
+    await expect(spinner).toHaveCSS("animation-name", "spin");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(spinner).toBeVisible();
+    await expect(spinner).toHaveCSS("animation-name", "none");
   } finally {
     finishRefresh();
   }
