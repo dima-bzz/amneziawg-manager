@@ -349,6 +349,35 @@ for (const operation of [
   });
 }
 
+test("overview does not inherit command notices from another page", async ({ page }) => {
+  let pendingDiagnostic: Promise<void> | undefined;
+  const { actions } = await openManager(page, {
+    beforeManage: async request => {
+      if (request.action === "diagnose") await pendingDiagnostic;
+    },
+  });
+  const overview = page.getByRole("button", { name: /Управление VPN$/ });
+  const diagnose = page.getByRole("button", { name: /Диагностика$/ });
+  const notice = page.locator("main > output.notice");
+  await diagnose.click();
+  await expect(notice).toContainText("manage diagnose");
+  await overview.click();
+  await expect(notice).toHaveCount(0);
+
+  let finishDiagnostic = () => {};
+  pendingDiagnostic = new Promise<void>(resolve => { finishDiagnostic = resolve; });
+  try {
+    await diagnose.click();
+    await expect.poll(() => actions.filter(action => action === "diagnose").length).toBe(2);
+    await overview.click();
+    await expect(notice).toContainText("Операция выполняется…");
+  } finally {
+    finishDiagnostic();
+  }
+  await expect(notice).toHaveCount(0);
+  expect(actions).toEqual(["list", "diagnose", "diagnose"]);
+});
+
 test("only the last queued page loads after a pending operation", async ({ page }) => {
   let releaseStats = () => {};
   const statsReady = new Promise<void>(resolve => { releaseStats = resolve; });

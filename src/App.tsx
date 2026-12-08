@@ -752,9 +752,18 @@ function App() {
       setOutput(sshErrorText(error));
       setNotice({ kind: "error", text: `Не удалось выполнить операцию: ${sshErrorText(error)}` });
     } finally {
+      if (queuedPage.current === "overview") {
+        queuedPage.current = null;
+        clearCommandNotice();
+      }
       operationRunning.current = false;
       setPending(null);
     }
+  }
+
+  function clearCommandNotice() {
+    setNotice(null);
+    setLastCommand("");
   }
 
   function recordUnknownOutcome(scope: Recovery["scope"], error: unknown, targetProfile: Profile) {
@@ -902,11 +911,15 @@ function App() {
   function navigate(target: Page) {
     setPage(target);
     if (operationRunning.current) {
-      queuedPage.current = target === "overview" ? null : target;
+      queuedPage.current = target;
       return;
     }
     queuedPage.current = null;
-    if (target === "overview" || !connected) return;
+    if (target === "overview") {
+      clearCommandNotice();
+      return;
+    }
+    if (!connected) return;
     return perform(target, async () => {
       if (target === "clients") { await refresh(); return }
       if (target === "backups") { await loadBackups(); return }
