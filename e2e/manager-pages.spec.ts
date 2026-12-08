@@ -17,8 +17,64 @@ test("connection settings show the saved SSH profile", async ({ page }) => {
   await expect(settings.getByLabel("Название профиля")).toHaveValue("Test VPN");
   await expect(settings.getByLabel("Адрес сервера")).toHaveValue("vpn.example.test");
   await expect(settings.getByLabel("Путь к приватному ключу")).toHaveValue("/test/key");
+  await expect(settings.getByLabel("Рабочая папка")).toHaveValue("");
+  await expect(settings.getByLabel("Рабочая папка")).toHaveAttribute("placeholder", "/root/awg");
   await settings.getByRole("button", { name: "Закрыть" }).click();
   await expect(settings).toHaveCount(0);
+});
+
+test("a custom work directory is saved and used for client files and backups", async ({ page }) => {
+  const { connectionDirectories, fileRequests, requests, savedFiles, deletedBackups } = await openManager(page);
+  const openSettings = page.getByRole("button", { name: /Подключение$/ });
+  await openSettings.click();
+  const settings = page.locator(".connection-modal");
+  await settings.getByLabel("Рабочая папка").fill("/opt/awg");
+  await expect(settings.getByLabel("Путь к скрипту")).toHaveAttribute("placeholder", "/opt/awg/manage_amneziawg.sh");
+  await settings.getByRole("button", { name: /Подключиться/ }).click();
+  await expect(settings).toHaveCount(0);
+  expect(connectionDirectories.at(-1)).toBe("/opt/awg");
+  await expect(page.locator(".server-card").getByText("/opt/awg", { exact: true })).toBeVisible();
+  await openSettings.click();
+  await expect(settings.getByLabel("Рабочая папка")).toHaveValue("/opt/awg");
+  await settings.getByRole("button", { name: "Закрыть" }).click();
+  await page.getByRole("button", { name: /Клиенты$/ }).first().click();
+  await page.getByRole("row").filter({ hasText: client.name }).getByRole("button", { name: "Файлы" }).click();
+  await expect.poll(() => fileRequests.map(request => request.dir)).toEqual(Array(4).fill("/opt/awg/clients"));
+  await page.getByRole("dialog", { name: "Файлы клиента" }).getByRole("button", { name: "Закрыть" }).click();
+  await page.getByRole("button", { name: /Резервные копии$/ }).first().click();
+  const archive = page.locator(".backup-list article").filter({ hasText: backup.name });
+  const path = `/opt/awg/backups/${backup.name}`;
+  await archive.getByRole("button", { name: "Скачать" }).click();
+  await expect.poll(() => savedFiles.map(file => file.path)).toEqual([`/test/output/${backup.name}`]);
+  await archive.getByRole("button", { name: "Восстановить" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Продолжить" }).click();
+  await expect.poll(() => requests.find(request => request.action === "restore")?.backupPath).toBe(path);
+  await archive.getByRole("button", { name: "Удалить" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Продолжить" }).click();
+  await expect.poll(() => deletedBackups).toEqual([path]);
+});
+
+test("unverified block-ru keeps health details and failed removal visible", async ({ page }) => {
+  const { requests } = await openManager(page, { blockEnabled: true, blockUnverified: true });
+  await page.getByRole("button", { name: /Проверка сервера$/ }).first().click();
+  const blockCheck = page.locator(".health-grid > div").filter({ hasText: "Запрет российских сетей" });
+  await expect(blockCheck.locator("dd")).toContainText("Не удалось проверить");
+  const reason = blockCheck.getByText("ipset не ответил", { exact: true });
+  await expect(reason).toBeHidden();
+  await blockCheck.getByText("Причина", { exact: true }).click();
+  await expect(reason).toBeVisible();
+  await blockCheck.getByText("Причина", { exact: true }).click();
+  await expect(reason).toBeHidden();
+  await expect(page.getByText(/Сетей в наборе:/)).toHaveCount(0);
+  await page.getByRole("button", { name: /Настройки сети$/ }).click();
+  await expect(page.getByText("Причина: ipset не ответил.", { exact: true })).toBeVisible();
+  await expect(page.getByText("Не удалось проверить", { exact: true })).toBeVisible();
+  await expect(page.getByText("Служба: активна", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Сетей в списке:|Правило:/)).toHaveCount(0);
+  await page.getByRole("button", { name: "Снять запрет", exact: true }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Продолжить" }).click();
+  await expect(page.getByText("Не удалось подтвердить снятие запрета", { exact: true })).toBeVisible();
+  expect(requests).toContainEqual(expect.objectContaining({ action: "block-ru", blockRuAction: "off" }));
 });
 
 test("clients show legacy expiry when the JSON response omits it", async ({ page }) => {

@@ -76,7 +76,8 @@ VPN управляется через разрешённый список ком
 
 - сервер с установленным `amneziawg-installer`;
 - доступ по SSH-ключу;
-- по умолчанию скрипт ожидается в `/root/awg/manage_amneziawg.sh`;
+- рабочая папка по умолчанию — `/root/awg`; для установки с `--conf-dir` укажите её в поле «Рабочая папка» профиля;
+- если поле «Путь к скрипту» пустое, менеджер запускает `manage_amneziawg.sh` из рабочей папки;
 - вход под `root` либо пользователь с passwordless `sudo` для нужных операций.
 
 ### Разработка
@@ -208,6 +209,9 @@ display VPN entry and exit addresses from the server check. Some features depend
 on the management script version; see the
 [`amneziawg-installer` releases](https://github.com/bivlked/amneziawg-installer/releases).
 A compatible script with JSON output for `list` and `stats` is required.
+The default work directory is `/root/awg`. For an installation using `--conf-dir`,
+set the work directory in its connection profile. Leave the script path empty to
+run `manage_amneziawg.sh` from that directory.
 
 Each SSH command has a 120-second timeout. If a change has an unknown outcome,
 refresh the server state and verify that the previous command has finished before

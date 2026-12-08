@@ -21,7 +21,6 @@ use std::{
 };
 use tauri::Manager;
 
-const DEFAULT_SCRIPT: &str = "/root/awg/manage_amneziawg.sh";
 const DEFAULT_AWG_DIR: &str = "/root/awg";
 const SSH_TIMEOUT: Duration = Duration::from_secs(120);
 const SSH_TIMEOUT_ERROR: &str = "SSH_TIMEOUT: истекло время ожидания ответа сервера";
@@ -114,6 +113,7 @@ struct SshProfile {
     private_key: Option<String>,
     use_sudo: bool,
     script_path: Option<String>,
+    work_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,13 +218,13 @@ enum NetworkReport {
     },
     BlockRu {
         enabled: bool,
-        in_force: bool,
-        active: bool,
-        rule: bool,
-        rule_first: bool,
-        networks: u32,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        in_force: Option<bool>,
+        active: Option<bool>,
+        rule: Option<bool>,
+        rule_first: Option<bool>,
+        networks: Option<u32>,
         leftover: Option<bool>,
+        unverified: Option<String>,
         changed: bool,
     },
 }
@@ -327,9 +327,10 @@ struct FirewallHealth {
 #[derive(Debug, Deserialize, Serialize)]
 struct BlockRuHealth {
     enabled: bool,
-    in_force: bool,
-    networks: u32,
-    leftover: bool,
+    in_force: Option<bool>,
+    networks: Option<u32>,
+    leftover: Option<bool>,
+    unverified: Option<String>,
 }
 
 impl ServerVersions {
@@ -512,8 +513,36 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn script_path(profile: &SshProfile) -> Result<&str, String> {
-    let path = profile.script_path.as_deref().unwrap_or(DEFAULT_SCRIPT);
+fn work_dir(profile: &SshProfile) -> Result<&str, String> {
+    let path = profile
+        .work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or(DEFAULT_AWG_DIR);
+    let path = path.trim_end_matches('/');
+    if !path.starts_with('/')
+        || !path[1..].split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        })
+    {
+        return Err("Укажите абсолютный путь к рабочей папке AmneziaWG Installer".into());
+    }
+    Ok(path)
+}
+
+fn script_path(profile: &SshProfile, directory: &str) -> Result<String, String> {
+    let Some(path) = profile
+        .script_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(format!("{directory}/manage_amneziawg.sh"));
+    };
     if !path.starts_with('/')
         || !path
             .chars()
@@ -521,7 +550,7 @@ fn script_path(profile: &SshProfile) -> Result<&str, String> {
     {
         return Err("Путь к manage_amneziawg.sh должен быть абсолютным".into());
     }
-    Ok(path)
+    Ok(path.to_owned())
 }
 
 fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
@@ -714,7 +743,6 @@ fn build_manage_args(request: &ManageRequest) -> Result<Vec<String>, String> {
                 .backup_path
                 .as_deref()
                 .ok_or("Не выбран файл резервной копии")?;
-            backup_filename(path)?;
             args.extend(["restore".into(), path.into()]);
         }
         "diagnose" => {
@@ -848,7 +876,14 @@ fn execute_ssh(profile: &SshProfile, remote_command: &str) -> Result<Output, Str
 
 #[tauri::command(async)]
 fn run_manage(profile: SshProfile, request: ManageRequest) -> Result<CommandResult, String> {
-    let mut result = execute_manage(&profile, &build_manage_args(&request)?)?;
+    let args = build_manage_args(&request)?;
+    if request.action == "restore" {
+        backup_filename(
+            &backup_dir(&profile)?,
+            args.last().ok_or("Не выбран файл резервной копии")?,
+        )?;
+    }
+    let mut result = execute_manage(&profile, &args)?;
     if request.json == Some(true) {
         result.report = parse_manage_report(&request.action, &result.stdout);
         if request.action == "check" && result.report.is_some() {
@@ -912,12 +947,13 @@ fn parse_checked_exit_ip(stderr: &str) -> Option<ExitIpHealth> {
 }
 
 fn execute_manage(profile: &SshProfile, manage_args: &[String]) -> Result<CommandResult, String> {
-    let path = script_path(profile)?;
+    let directory = work_dir(profile)?;
+    let path = script_path(profile, directory)?;
     let mut remote_parts = Vec::new();
     if profile.use_sudo && profile.user != "root" {
         remote_parts.extend(["sudo".to_string(), "-n".to_string()]);
     }
-    remote_parts.extend(["bash".to_string(), shell_quote(path)]);
+    remote_parts.extend(["bash".to_string(), shell_quote(&path)]);
     remote_parts.extend(manage_args.iter().map(|arg| shell_quote(arg)));
     let output = execute_ssh(profile, &remote_parts.join(" "))?;
     Ok(CommandResult {
@@ -972,14 +1008,17 @@ fn read_client_file(
         _ => return Err("Этот тип файла не разрешён".into()),
     };
     let file_name = format!("{client}.{extension}");
+    let work_dir = work_dir(&profile)?;
     let dir = dir
         .as_deref()
         .map(str::trim)
         .filter(|dir| !dir.is_empty())
-        .unwrap_or(DEFAULT_AWG_DIR);
+        .unwrap_or(work_dir);
     let directory = Path::new(dir);
-    let valid_directory = directory.strip_prefix(DEFAULT_AWG_DIR).is_ok_and(|relative| {
-        relative.components().all(|component| matches!(component, std::path::Component::Normal(_)))
+    let valid_directory = directory.strip_prefix(work_dir).is_ok_and(|relative| {
+        relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
     });
     if !valid_directory || dir.contains(['\n', '\r', '\0']) {
         return Err("Недопустимый каталог файлов клиента".into());
@@ -990,7 +1029,7 @@ fn read_client_file(
 
 #[tauri::command(async)]
 fn list_backups(profile: SshProfile) -> Result<Vec<BackupInfo>, String> {
-    let directory = backup_dir();
+    let directory = backup_dir(&profile)?;
     let remote = format!(
         "{}find {} -maxdepth 1 -type f -name 'awg_backup_*.tar.gz' -printf '%f\\t%s\\t%T@\\n'",
         sudo_prefix(&profile),
@@ -1032,8 +1071,8 @@ fn parse_backups(directory: &str, stdout: &str) -> Vec<BackupInfo> {
     backups
 }
 
-fn backup_dir() -> String {
-    format!("{DEFAULT_AWG_DIR}/backups")
+fn backup_dir(profile: &SshProfile) -> Result<String, String> {
+    Ok(format!("{}/backups", work_dir(profile)?))
 }
 
 fn is_backup_filename(name: &str) -> bool {
@@ -1047,15 +1086,15 @@ fn is_backup_filename(name: &str) -> bool {
         })
 }
 
-fn backup_filename(path: &str) -> Result<&str, String> {
-    path.strip_prefix(&format!("{}/", backup_dir()))
+fn backup_filename<'a>(directory: &str, path: &'a str) -> Result<&'a str, String> {
+    path.strip_prefix(&format!("{directory}/"))
         .filter(|name| is_backup_filename(name))
         .ok_or_else(|| "Недопустимый путь резервной копии".into())
 }
 
 #[tauri::command(async)]
 fn read_backup(profile: SshProfile, path: String) -> Result<RemoteFile, String> {
-    let name = backup_filename(&path)?;
+    let name = backup_filename(&backup_dir(&profile)?, &path)?;
     read_remote_file(&profile, &path, name, "application/gzip")
 }
 
@@ -1103,7 +1142,7 @@ fn remote_error(output: &Output) -> String {
 
 #[tauri::command(async)]
 fn delete_backup(profile: SshProfile, path: String) -> Result<(), String> {
-    backup_filename(&path)?;
+    backup_filename(&backup_dir(&profile)?, &path)?;
     let output = execute_ssh(
         &profile,
         &format!("{}rm -- {}", sudo_prefix(&profile), shell_quote(&path)),
@@ -1196,6 +1235,7 @@ mod tests {
             private_key: None,
             use_sudo: false,
             script_path: None,
+            work_dir: None,
         };
         let first = session_for(&profile);
         assert_eq!(first, session_for(&profile));
@@ -1438,6 +1478,17 @@ mod tests {
         assert_eq!(current.port.init_mismatch, Some(true));
         assert_eq!(current.protocol.as_deref(), Some("3.1"));
 
+        check["block_ru"] = serde_json::json!({
+            "enabled": true, "in_force": null, "networks": null, "leftover": null,
+            "unverified": "ipset не ответил"
+        });
+        let unverified = parse_server_health(&check.to_string(), "").unwrap();
+        assert_eq!(unverified.clients.total, 2);
+        let block = unverified.block_ru.unwrap();
+        assert_eq!(block.in_force, None);
+        assert_eq!(block.networks, None);
+        assert_eq!(block.unverified.as_deref(), Some("ipset не ответил"));
+
         let diagnostics = concat!(
             "[2026-11-30 15:48:25] INFO: Exit address:\n",
             "[2026-11-30 15:48:25] ERROR:  - 203.0.113.7 is not on any server interface: warning\n",
@@ -1569,8 +1620,8 @@ mod tests {
             report.network,
             Some(NetworkReport::BlockRu {
                 enabled: true,
-                in_force: true,
-                networks: 100,
+                in_force: Some(true),
+                networks: Some(100),
                 changed: false,
                 ..
             })
@@ -1622,9 +1673,44 @@ mod tests {
     }
 
     #[test]
+    fn keeps_unverified_block_status_distinct_from_disabled() {
+        let report = parse_manage_report(
+            "block-ru",
+            r#"{"command":"block-ru","ok":true,"enabled":true,"in_force":null,"active":true,"rule":null,"rule_first":null,"networks":null,"leftover":null,"unverified":"iptables не ответил","changed":false}"#,
+        ).unwrap();
+        assert!(matches!(report.network, Some(NetworkReport::BlockRu {
+            enabled: true, in_force: None, rule: None, networks: None, unverified: Some(reason), ..
+        }) if reason == "iptables не ответил"));
+    }
+
+    #[test]
+    fn resolves_paths_from_the_profile_work_directory() {
+        let mut profile: SshProfile = serde_json::from_str(
+            r#"{"host":"vpn.example.test","port":22,"user":"root","useSudo":false}"#,
+        )
+        .unwrap();
+        assert_eq!(work_dir(&profile).unwrap(), "/root/awg");
+        profile.work_dir = Some(" /opt/awg/ ".into());
+        let directory = work_dir(&profile).unwrap();
+        assert_eq!(
+            script_path(&profile, directory).unwrap(),
+            "/opt/awg/manage_amneziawg.sh"
+        );
+        assert_eq!(backup_dir(&profile).unwrap(), "/opt/awg/backups");
+        profile.script_path = Some("/opt/tools/manage_amneziawg_en.sh".into());
+        assert_eq!(
+            script_path(&profile, work_dir(&profile).unwrap()).unwrap(),
+            "/opt/tools/manage_amneziawg_en.sh"
+        );
+        profile.work_dir = Some("/opt/../awg".into());
+        assert!(work_dir(&profile).is_err());
+    }
+
+    #[test]
     fn restores_only_archive_paths_in_the_backup_directory() {
+        let directory = "/srv/vpn/backups";
         let backups = parse_backups(
-            &backup_dir(),
+            directory,
             concat!(
                 "awg_backup_old.tar.gz\t10\t123.5\n",
                 "awg_backup_new.tar.gz\t20\t456.0\n",
@@ -1640,9 +1726,12 @@ mod tests {
             build_manage_args(&input).unwrap().last(),
             Some(&backups[0].path)
         );
-        assert!(backup_filename("/srv/vpn/backups/awg_backup_new.tar.gz").is_err());
-        assert!(backup_filename("/root/awg/backups/extra/awg_backup_new.tar.gz").is_err());
-        assert!(backup_filename("/root/awg/backups/other.tar.gz").is_err());
+        assert!(backup_filename(directory, &backups[0].path).is_ok());
+        assert!(backup_filename(directory, "/root/awg/backups/awg_backup_new.tar.gz").is_err());
+        assert!(
+            backup_filename(directory, "/srv/vpn/backups/extra/awg_backup_new.tar.gz").is_err()
+        );
+        assert!(backup_filename(directory, "/srv/vpn/backups/other.tar.gz").is_err());
     }
 
     #[test]

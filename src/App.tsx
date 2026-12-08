@@ -5,14 +5,15 @@ import { writeFile } from "@tauri-apps/plugin-fs";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import "./App.css";
 
-type Profile = { host: string; port: number; user: string; identityFile: string; privateKey: string; useSudo: boolean; scriptPath: string };
+type Profile = { host: string; port: number; user: string; identityFile: string; privateKey: string; useSudo: boolean; scriptPath: string; workDir?: string };
 type ClientStatus = { status?: string; status_code?: string };
 type ClientExpiry = { expires_at?: number | null; expires_at_error?: string | null; expiry_display?: string };
 type Client = ClientStatus & ClientExpiry & { name: string; ip?: string; client_ipv6?: string; clientIpv6?: string; dir?: string | null };
 type ExpiryAction = "set" | "extend" | "clear";
 type ExpiryEditor = { client: string; current: ClientExpiry; action: ExpiryAction; duration: string };
 type ClientOperationResult = { name: string; status: string };
-type BlockRuReport = { command: "block-ru"; enabled: boolean; in_force: boolean; active: boolean; rule: boolean; rule_first: boolean; networks: number; leftover?: boolean; changed: boolean };
+type BlockRuHealth = { enabled: boolean; in_force: boolean | null; networks: number | null; leftover?: boolean | null; unverified?: string | null };
+type BlockRuReport = BlockRuHealth & { command: "block-ru"; active: boolean | null; rule: boolean | null; rule_first: boolean | null; changed: boolean };
 type NetworkReport = BlockRuReport
   | { command: "port"; old: number; new: number; changed: boolean; init_synced: boolean | null; regenerated: number | null; failed: number | null }
   | { command: "exit-ip"; exit_ip: string; changed: boolean };
@@ -40,7 +41,7 @@ type ServerHealth = {
   module: { loaded: boolean; version: string | null };
   clients: { total: number };
   firewall: { ufw_active: boolean; port_allowed: boolean };
-  block_ru?: { enabled: boolean; in_force: boolean; networks: number; leftover: boolean };
+  block_ru?: BlockRuHealth;
   protocol: string | null;
   protocol_error: string | null;
   versions: ServerVersions | null;
@@ -71,7 +72,9 @@ type ClientArtifact = {
 };
 type SavedProfile = Omit<Profile, "privateKey"> & { id: string; name: string };
 
-const initialProfile: Profile = { host: "", port: 22, user: "root", identityFile: "", privateKey: "", useSudo: false, scriptPath: "/root/awg/manage_amneziawg.sh" };
+const defaultWorkDir = "/root/awg";
+const defaultScriptPath = `${defaultWorkDir}/manage_amneziawg.sh`;
+const initialProfile: Profile = { host: "", port: 22, user: "root", identityFile: "", privateKey: "", useSudo: false, scriptPath: "", workDir: "" };
 const defaultProfileStorageKey = "amneziawg.defaultProfile";
 const clientArtifactTypes = [
   { kind: "conf", label: "Конфигурация (.conf)", image: false },
@@ -96,7 +99,7 @@ const pageMeta: Record<Page, { eyebrow: string; title: string; description: stri
   stats: { eyebrow: "ТРАФИК", title: "Статистика", description: "Ответ команды stats" },
   backups: { eyebrow: "ЗАЩИТА ДАННЫХ", title: "Резервные копии", description: "Создание резервной копии конфигурации" },
   check: { eyebrow: "СОСТОЯНИЕ", title: "Проверка сервера", description: "Сервис, интерфейс, порт и настройки" },
-  diagnose: { eyebrow: "ОБСЛУЖИВАНИЕ", title: "Диагностика", description: "Расширенная самопроверка AmneziaWG" },
+  diagnose: { eyebrow: "ОБСЛУЖИВАНИЕ", title: "Диагностика", description: "Расширенная проверка VPN-сервера" },
   module: { eyebrow: "ОБСЛУЖИВАНИЕ", title: "Модуль AmneziaWG", description: "Результат восстановления модуля ядра" },
   restart: { eyebrow: "ОБСЛУЖИВАНИЕ", title: "Перезапуск", description: "Результат перезапуска сервиса" },
   network: { eyebrow: "СЕТЬ", title: "Настройки сети", description: "UDP-порт VPN, адрес выхода и правила доступа" },
@@ -161,7 +164,12 @@ function isSavedProfile(value: unknown): value is SavedProfile {
   return typeof item.id === "string" && typeof item.name === "string" &&
     typeof item.host === "string" && !!item.host.trim() && typeof item.user === "string" && !!item.user.trim() &&
     typeof item.port === "number" && Number.isInteger(item.port) && item.port >= 1 && item.port <= 65535 &&
-    typeof item.identityFile === "string" && typeof item.scriptPath === "string" && typeof item.useSudo === "boolean";
+    typeof item.identityFile === "string" && typeof item.scriptPath === "string" && typeof item.useSudo === "boolean" &&
+    (item.workDir === undefined || typeof item.workDir === "string");
+}
+
+function profileWorkDir(profile: Pick<Profile, "workDir">): string {
+  return (profile.workDir?.trim() || defaultWorkDir).replace(/\/+$/, "");
 }
 
 function serverAddress(profile: Profile): string {
@@ -288,8 +296,9 @@ function ActionButton({ pending, during, disabled, children, ...props }: Readonl
   </button>;
 }
 
-function blockStatusText(block: { in_force: boolean; enabled: boolean } | null): string {
+function blockStatusText(block: BlockRuHealth | null): string {
   if (!block) return "Состояние неизвестно";
+  if (block.in_force === null) return "Не удалось проверить";
   if (block.in_force) return "Действует";
   return block.enabled ? "Включён, но не действует" : "Выключен";
 }
@@ -324,12 +333,20 @@ function ServerHealthDetails({ health, versions }: Readonly<{ health: ServerHeal
   ];
   if (health.endpoint !== undefined) info.push(["Адрес входа", health.endpoint ?? automaticEndpointText]);
   if (health.exit_ip !== undefined) info.push(["Адрес выхода", health.exit_ip ?? unconfiguredExitIpText]);
-  if (block) {
-    const status = blockStatusText(block);
-    info.push(["Запрет российских сетей", `${status} · Сетей в наборе: ${block.networks}`]);
-  }
   return <>
-    <dl className="health-grid">{info.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+    <dl className="health-grid">
+      {info.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+      {block && <div>
+        <dt>Запрет российских сетей</dt>
+        <dd>
+          {blockStatusText(block)}{block.networks !== null && ` · Сетей в наборе: ${block.networks}`}
+          {block.unverified && <details className="health-block-reason">
+            <summary>Причина</summary>
+            <p>{block.unverified}</p>
+          </details>}
+        </dd>
+      </div>}
+    </dl>
     {port.init_mismatch && <p className="health-warning">Настройка порта в awgsetup_cfg.init отсутствует или не совпадает с ListenPort.</p>}
     {health.exit_ip_on_interface === false && <p className="health-warning">Настроенный адрес выхода отсутствует на сетевых интерфейсах сервера.</p>}
     {block?.leftover && <p className="health-warning">Запрет настроен как выключенный, но на сервере осталось правило или набор сетей.</p>}
@@ -386,8 +403,13 @@ function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChang
   const block = status.block;
   const unavailableExitIp = busy ? "—" : "Не удалось определить";
   const exitIpLabel = status.exitIp === null ? unavailableExitIp : status.exitIp || unconfiguredExitIpText;
-  const presentRuleLabel = block?.rule_first ? "в приоритете" : "может быть обойдено предыдущими правилами";
-  const ruleLabel = block?.rule ? presentRuleLabel : "отсутствует";
+  const presentRuleLabel = block?.rule_first === null ? "присутствует" : block?.rule_first ? "в приоритете" : "может быть обойдено предыдущими правилами";
+  const blockDetails: string[] = [];
+  if (block) {
+    if (block.networks !== null) blockDetails.push(`Сетей в списке: ${block.networks}`);
+    if (block.active !== null) blockDetails.push(`Служба: ${block.active ? "активна" : "неактивна"}`);
+    if (block.rule !== null) blockDetails.push(`Правило: ${block.rule ? presentRuleLabel : "отсутствует"}`);
+  }
   return <>
     <section className="panel network-panel">
       <div className="panel-title"><div><h2>UDP-порт VPN</h2><p>Порт, указанный в конфигурации сервера</p></div></div>
@@ -418,8 +440,9 @@ function NetworkSettings({ status, busy, supportsBlockRu, updatingBlock, onChang
       <div className="panel-title"><div><h2>Доступ к российским IPv4-адресам</h2><p>Запрет исходящего трафика клиентов VPN в российские IPv4-сети</p></div></div>
       <div className="network-panel-body">
         <p>Запрет: <strong>{blockStatusText(block)}</strong></p>
-        {block && <p>Сетей в списке: {block.networks} · Служба: {block.active ? "активна" : "неактивна"} · Правило: {ruleLabel}</p>}
+        {blockDetails.length > 0 && <p>{blockDetails.join(" · ")}</p>}
         {block?.leftover && <p className="health-warning">Запрет выключен, но на сервере осталось правило или набор сетей.</p>}
+        {block?.unverified && <p className="health-warning">Причина: {block.unverified}.</p>}
         {status.blockError && <p className="inline-error">{status.blockError}</p>}
         <div className="selection-actions">
           <button className="secondary" disabled={busy || !block} onClick={() => onChange({ action: "block-ru", blockRuAction: block?.enabled ? "off" : "on" })}>{block?.enabled ? "Снять запрет" : "Включить запрет"}</button>
@@ -525,7 +548,9 @@ function App() {
   useEffect(() => {
     try {
       const parsed: unknown = JSON.parse(localStorage.getItem("amneziawg.profiles") ?? "[]");
-      const stored = Array.isArray(parsed) ? parsed.filter(isSavedProfile) : [];
+      const stored = Array.isArray(parsed) ? parsed.filter(isSavedProfile).map(item => (
+        item.workDir === undefined && item.scriptPath === defaultScriptPath ? { ...item, scriptPath: "" } : item
+      )) : [];
       setSavedProfiles(stored);
       const preferredId = localStorage.getItem(defaultProfileStorageKey);
       const preferred = stored.find(item => item.id === preferredId && item.identityFile.trim());
@@ -629,7 +654,8 @@ function App() {
   const defaultProfileAction = isDefaultProfile ? "Снять отметку по умолчанию" : "Сделать профилем по умолчанию";
   const connectionIsSaved = !!selectedSavedProfile && !!draftProfile.identityFile && !draftProfile.privateKey &&
     selectedSavedProfile.identityFile === draftProfile.identityFile &&
-    selectedSavedProfile.useSudo === draftProfile.useSudo && selectedSavedProfile.scriptPath === draftProfile.scriptPath;
+    selectedSavedProfile.useSudo === draftProfile.useSudo && selectedSavedProfile.scriptPath.trim() === draftProfile.scriptPath.trim() &&
+    profileWorkDir(selectedSavedProfile) === profileWorkDir(draftProfile);
   function isPending(action: PendingAction, item?: string): boolean {
     return pending?.action === action && (item === undefined || pending.item === item);
   }
@@ -912,6 +938,8 @@ function App() {
     setNetworkStatus(current => ({ ...current, block: report, blockError: null }));
     if (change.blockRuAction === "update") {
       setNotice(report.changed ? { kind: "success", text: "Список сетей обновлён" } : { kind: "warning", text: "Свежий список не получен. Фактическое состояние запрета показано ниже." });
+    } else if (report.in_force === null) {
+      setNotice({ kind: "warning", text: "Не удалось проверить состояние запрета." });
     } else if (report.enabled && !report.in_force) {
       setNotice({ kind: "warning", text: "Запрет включён, но сейчас не действует" });
     }
@@ -1374,7 +1402,8 @@ function App() {
           <dl>
             <div><dt>Сервер</dt><dd>{connecting ? "Подключение…" : serverLabel}</dd></div>
             <div><dt>Пользователь</dt><dd>{profile.user}</dd></div>
-            <div><dt>Скрипт</dt><dd className="mono">{profile.scriptPath}</dd></div>
+            <div><dt>Рабочая папка</dt><dd className="mono">{profileWorkDir(profile)}</dd></div>
+            <div><dt>Скрипт</dt><dd className="mono">{profile.scriptPath.trim() || `${profileWorkDir(profile)}/manage_amneziawg.sh`}</dd></div>
             <div><dt>Версия скрипта</dt><dd>{serverVersions?.script_version ?? (connected ? "Не определена" : "—")}</dd></div>
             {libraryVersion && <div><dt>Версия библиотеки</dt><dd>
               {libraryVersion}
@@ -1496,7 +1525,14 @@ function App() {
         <label>Адрес сервера<input disabled={busy} required placeholder="vpn.example.com или 203.0.113.10" value={draftProfile.host} onChange={e => setDraftProfile({ ...draftProfile, host: e.target.value })} /></label>
         <div className="form-row"><label>Пользователь<input disabled={busy} required value={draftProfile.user} onChange={e => setDraftProfile({ ...draftProfile, user: e.target.value, useSudo: e.target.value !== "root" })} /></label><label>Порт<input disabled={busy} type="number" min="1" max="65535" value={draftProfile.port} onChange={e => setDraftProfile({ ...draftProfile, port: Number(e.target.value) })} /></label></div>
         <div className="key-choice"><label>Путь к приватному ключу<input disabled={busy} placeholder="/Users/name/.ssh/id_ed25519" value={draftProfile.identityFile} onChange={e => setDraftProfile({ ...draftProfile, identityFile: e.target.value, privateKey: e.target.value ? "" : draftProfile.privateKey })} /></label><span>или</span><label>Вставить приватный ключ<textarea disabled={busy} rows={5} placeholder={'-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----'} value={draftProfile.privateKey} onChange={e => setDraftProfile({ ...draftProfile, privateKey: e.target.value, identityFile: e.target.value ? "" : draftProfile.identityFile })} /></label></div>
-        <label>Путь к скрипту<input disabled={busy} value={draftProfile.scriptPath} onChange={e => setDraftProfile({ ...draftProfile, scriptPath: e.target.value })} /></label>
+        <div className="connection-path-field">
+          <label>Рабочая папка<input disabled={busy} placeholder={defaultWorkDir} aria-describedby="work-dir-hint" value={draftProfile.workDir ?? ""} onChange={e => setDraftProfile({ ...draftProfile, workDir: e.target.value })} /></label>
+          <p id="work-dir-hint">Укажите папку из <code>--conf-dir</code>. Если флаг не использовали, оставьте поле пустым.</p>
+        </div>
+        <div className="connection-path-field">
+          <label>Путь к скрипту (необязательно)<input disabled={busy} placeholder={`${profileWorkDir(draftProfile)}/manage_amneziawg.sh`} aria-describedby="script-path-hint" value={draftProfile.scriptPath} onChange={e => setDraftProfile({ ...draftProfile, scriptPath: e.target.value })} /></label>
+          <p id="script-path-hint">Только если скрипт переименовали или он лежит вне рабочей папки.</p>
+        </div>
         <label className="check"><input type="checkbox" disabled={busy} checked={draftProfile.useSudo} onChange={e => setDraftProfile({ ...draftProfile, useSudo: e.target.checked })} /> Выполнять через sudo без запроса пароля</label>
         {!preferredProfile && !connectionIsSaved && <p className="hint">Для автоподключения сохраните профиль с путём к SSH-ключу. Если профилей несколько, отметьте нужный звездой.</p>}
       </div>
