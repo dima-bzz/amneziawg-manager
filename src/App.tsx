@@ -62,6 +62,80 @@ type Confirmation = (RemoteConfirmation & { profile: Profile })
 type Recovery = { scope: "clients" | "backups" | "restore" | "network" | "check"; message: string; checked: boolean };
 type PendingAction = Page | Confirmation["action"] | "connect" | "refresh" | "recover" | "add" | "modify" | "rename" | "expiry-read" | "expiry" | "regen-selected" | "backup" | "client-files" | "download-backup" | "copy-file" | "save-file" | "block-ru-update";
 type StatRow = ClientStatus & { name: string; ip?: string; rx: number; tx: number; last_handshake?: number };
+type TableSort<Column> = { column: Column; direction: "ascending" | "descending" };
+
+const tableCollator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
+
+function ipv6SortValue(address?: string): bigint | undefined {
+  if (!address) return undefined;
+  const [head, tail, extra] = address.toLowerCase().split("::");
+  if (extra !== undefined) return undefined;
+  const groups = head ? head.split(":") : [];
+  if (tail !== undefined) {
+    const suffix = tail ? tail.split(":") : [];
+    const omitted = 8 - groups.length - suffix.length;
+    if (omitted < 1) return undefined;
+    groups.push(...Array<string>(omitted).fill("0"), ...suffix);
+  }
+  if (groups.length !== 8 || !groups.every(group => /^[0-9a-f]{1,4}$/.test(group))) return undefined;
+  return BigInt(`0x${groups.map(group => group.padStart(4, "0")).join("")}`);
+}
+
+const clientColumns = {
+  "Имя": (row: Client) => row.name,
+  IPv4: (row: Client) => row.ip || undefined,
+  IPv6: (row: Client) => ipv6SortValue(row.client_ipv6 ?? row.clientIpv6),
+  "Статус": (row: Client) => row.status,
+};
+
+const statsColumns = {
+  "Клиент": (row: StatRow) => row.name,
+  IP: (row: StatRow) => row.ip || undefined,
+  "Получено": (row: StatRow) => row.rx,
+  "Отправлено": (row: StatRow) => row.tx,
+  "Последний handshake": (row: StatRow) => row.last_handshake ?? 0,
+  "Статус": (row: StatRow) => row.status,
+};
+
+function matchesClientSearch(row: Pick<Client, "name" | "ip" | "client_ipv6" | "clientIpv6">, query: string): boolean {
+  return [row.name, row.ip, row.client_ipv6, row.clientIpv6].some(value => value?.toLowerCase().includes(query));
+}
+
+function findTableRows<Row extends Pick<Client, "name" | "ip" | "client_ipv6" | "clientIpv6">, Column extends string>(
+  rows: Row[], query: string, sort: TableSort<Column>,
+  columns: Record<Column, (row: Row) => string | number | bigint | undefined>,
+): Row[] {
+  const search = query.trim().toLowerCase();
+  const filtered = search ? rows.filter(row => matchesClientSearch(row, search)) : rows;
+  const getValue = columns[sort.column];
+  const direction = sort.direction === "ascending" ? 1 : -1;
+  return filtered.map(row => ({ row, value: getValue(row) })).sort((left, right) => {
+    const a = left.value;
+    const b = right.value;
+    if (a === undefined) return b === undefined ? 0 : 1;
+    if (b === undefined) return -1;
+    if (typeof a === "string" && typeof b === "string") return direction * tableCollator.compare(a, b);
+    return a === b ? 0 : a < b ? -direction : direction;
+  }).map(({ row }) => row);
+}
+
+function nextTableSort<Column>(current: TableSort<Column>, column: Column): TableSort<Column> {
+  return { column, direction: current.column === column && current.direction === "ascending" ? "descending" : "ascending" };
+}
+
+function SortableHeading<Column extends string>({ column, sort, onSort }: Readonly<{
+  column: Column; sort: TableSort<Column>; onSort: (column: Column) => void;
+}>) {
+  const direction = sort.column === column ? sort.direction : undefined;
+  return <th scope="col" aria-sort={direction}>
+    <button className="table-sort" type="button" onClick={() => onSort(column)}>
+      {column}<svg viewBox="1 3 14 10" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        {direction !== "descending" && <path d="M5 12V4M2 7l3-3 3 3" />}
+        {direction !== "ascending" && <path d="M11 4v8m-3-3 3 3 3-3" />}
+      </svg>
+    </button>
+  </th>;
+}
 type Backup = { name: string; path: string; size: number; modifiedAt: number };
 type RemoteFile = { name: string; mimeType: string; base64: string };
 type ClientArtifact = {
@@ -458,6 +532,9 @@ function App() {
   const [appVersion, setAppVersion] = useState("");
   const [draftProfile, setDraftProfile] = useState(initialProfile);
   const [clients, setClients] = useState<Client[]>([]);
+  const [clientSearchOpen, setClientSearchOpen] = useState(false);
+  const [clientSearch, setClientSearch] = useState("");
+  const [clientSort, setClientSort] = useState<TableSort<keyof typeof clientColumns>>({ column: "Имя", direction: "ascending" });
   const [clientsStale, setClientsStale] = useState(true);
   const [statsStale, setStatsStale] = useState(true);
   const [recoveries, setRecoveries] = useState<Record<string, Recovery>>({});
@@ -492,6 +569,10 @@ function App() {
   const [editValue, setEditValue] = useState("");
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [stats, setStats] = useState<StatRow[]>([]);
+  const [statsSearch, setStatsSearch] = useState("");
+  const [statsSort, setStatsSort] = useState<TableSort<keyof typeof statsColumns>>({ column: "Клиент", direction: "ascending" });
+  const visibleClients = useMemo(() => findTableRows(clients, clientSearch, clientSort, clientColumns), [clients, clientSearch, clientSort]);
+  const visibleStats = useMemo(() => findTableRows(stats, statsSearch, statsSort, statsColumns), [stats, statsSearch, statsSort]);
   const [backups, setBackups] = useState<Backup[]>([]);
   const [backupError, setBackupError] = useState("");
   const [savedProfiles, setSavedProfiles] = useState<SavedProfile[]>([]);
@@ -1420,8 +1501,19 @@ function App() {
         </section>
       </>}
       {page === "clients" && <section className="panel clients-panel"><div className="panel-title"><div><h2>Клиенты</h2><p>Устройства с доступом к VPN</p></div><div className="selection-actions">
-          <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={() => confirmRemote({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", clientNames: clients.map(client => client.name), message: "Будут обновлены .conf, QR-коды и vpn:// URI клиентов из текущего списка. Новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>
-          {supportsRouteReset && <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={confirmRouteReset}>Сбросить маршруты</button>}
+          {clientSearchOpen ? <input id="client-table-search" className="table-search-input" type="search" autoFocus aria-label="Поиск клиентов по имени или IP" placeholder="Поиск по имени или IP" value={clientSearch} onChange={event => {
+            const search = event.target.value;
+            setClientSearch(search);
+            const query = search.trim().toLowerCase();
+            if (query) setSelected(current => new Set(clients.filter(client => current.has(client.name) && matchesClientSearch(client, query)).map(client => client.name)));
+          }} /> : <>
+            <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={() => confirmRemote({ action: "regen-all", title: "Перегенерировать конфиги всех клиентов?", clientNames: clients.map(client => client.name), message: "Будут обновлены .conf, QR-коды и vpn:// URI клиентов из текущего списка. Новые файлы может потребоваться заново импортировать на устройства." })}>Перегенерировать все</button>
+            {supportsRouteReset && <button className="secondary" disabled={clientActionsDisabled || !clients.length} onClick={confirmRouteReset}>Сбросить маршруты</button>}
+          </>}
+          <button type="button" className="secondary client-search-toggle" disabled={busy} aria-expanded={clientSearchOpen} aria-controls={clientSearchOpen ? "client-table-search" : undefined} onClick={() => {
+            setClientSearchOpen(!clientSearchOpen);
+            if (clientSearchOpen) setClientSearch("");
+          }}>Поиск</button>
         </div></div>
           {clientsStale && connected && <output className="notice warning data-warning"><strong>Список клиентов не актуален. Обновите его, чтобы выполнять действия над клиентами.</strong></output>}
           {selected.size > 0 && <div className="client-selection-bar">
@@ -1432,8 +1524,10 @@ function App() {
             </div>
           </div>}
           <div className="table-wrap"><table>
-            <thead><tr><th></th><th>Имя</th><th>IPv4</th><th>IPv6</th><th>Статус</th><th className="client-expiry-heading">Срок действия</th><th></th></tr></thead>
-            <tbody>{clients.length ? clients.map(client => <tr key={client.name}>
+            <thead><tr><th></th>{(Object.keys(clientColumns) as (keyof typeof clientColumns)[]).map(column =>
+              <SortableHeading key={column} column={column} sort={clientSort} onSort={column => setClientSort(current => nextTableSort(current, column))} />
+            )}<th className="client-expiry-heading">Срок действия</th><th></th></tr></thead>
+            <tbody>{visibleClients.length ? visibleClients.map(client => <tr key={client.name}>
               <td><input type="checkbox" disabled={clientActionsDisabled} checked={selected.has(client.name)} onChange={() => toggle(client.name)} /></td>
               <td><strong>{client.name}</strong></td><td className="mono">{String(client.ip ?? "—")}</td><td className="mono">{String(client.client_ipv6 ?? client.clientIpv6 ?? "—")}</td>
               <td><span className="status">{String(client.status ?? "Нет данных")}</span></td>
@@ -1460,13 +1554,20 @@ function App() {
                   </fieldset>}
                 </div> : <button className="row-action" disabled={clientActionsDisabled} onClick={() => openClientEditor(client.name)}>Изменить</button>}
               </div></td>
-            </tr>) : <tr><td colSpan={7} className="empty">Нажмите «Обновить», чтобы загрузить клиентов</td></tr>}</tbody>
+            </tr>) : <tr><td colSpan={7} className="empty">{clients.length ? "Клиенты не найдены" : "Нажмите «Обновить», чтобы загрузить клиентов"}</td></tr>}</tbody>
           </table></div>
         </section>}
       {page === "stats" && <section className="panel stats-panel">
-        <div className="panel-title"><div><h2>Трафик клиентов</h2><p>Данные команды stats --json</p></div></div>
+        <div className="panel-title"><div><h2>Трафик клиентов</h2><p>Данные команды stats --json</p></div>
+          <input className="table-search-input" type="search" aria-label="Поиск по имени клиента или IP в статистике" placeholder="Поиск по имени или IP" value={statsSearch} onChange={event => setStatsSearch(event.target.value)} />
+        </div>
         {statsStale && connected && !isPending("stats") && <output className="notice warning data-warning"><strong>Актуальная статистика недоступна. Нажмите «Обновить».</strong></output>}
-        <div className="table-wrap"><table><thead><tr><th>Клиент</th><th>IP</th><th>Получено</th><th>Отправлено</th><th>Последний handshake</th><th>Статус</th></tr></thead><tbody>{stats.length ? stats.map(row => <tr key={row.name}><td><strong>{row.name}</strong></td><td className="mono">{row.ip ?? "—"}</td><td>{bytes(row.rx)}</td><td>{bytes(row.tx)}</td><td>{row.last_handshake ? new Date(row.last_handshake * 1000).toLocaleString("ru-RU") : "Никогда"}</td><td><span className="status">{row.status ?? "Нет данных"}</span></td></tr>) : <tr><td className="empty" colSpan={6}>{isPending("stats") ? "Загружаем статистику…" : "Статистика отсутствует"}</td></tr>}</tbody></table></div>
+        <div className="table-wrap"><table>
+          <thead><tr>{(Object.keys(statsColumns) as (keyof typeof statsColumns)[]).map(column =>
+            <SortableHeading key={column} column={column} sort={statsSort} onSort={column => setStatsSort(current => nextTableSort(current, column))} />
+          )}</tr></thead>
+          <tbody>{visibleStats.length ? visibleStats.map(row => <tr key={row.name}><td><strong>{row.name}</strong></td><td className="mono">{row.ip ?? "—"}</td><td>{bytes(row.rx)}</td><td>{bytes(row.tx)}</td><td>{row.last_handshake ? new Date(row.last_handshake * 1000).toLocaleString("ru-RU") : "Никогда"}</td><td><span className="status">{row.status ?? "Нет данных"}</span></td></tr>) : <tr><td className="empty" colSpan={6}>{isPending("stats") ? "Загружаем статистику…" : stats.length ? "Клиенты не найдены" : "Статистика отсутствует"}</td></tr>}</tbody>
+        </table></div>
       </section>}
       {page === "backups" && <section className="panel backups-panel">
         <div className="panel-title"><div><h2>Резервные копии</h2><p>Архивы из каталога сервера</p></div>

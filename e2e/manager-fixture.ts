@@ -28,6 +28,8 @@ type ManagerOptions = {
   startWithoutProfiles?: boolean;
   restoreError?: boolean;
   secondClient?: boolean;
+  clientRows?: (typeof client & { client_ipv6?: string; status_code?: string })[];
+  statsRows?: { name: string; ip: string; rx: number; tx: number; last_handshake: number; status_code: string }[];
   beforeManage?: (request: ManageRequest, profile: TestProfile | undefined) => Promise<void>;
 };
 
@@ -50,7 +52,7 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
   const connectionDirectories: (string | undefined)[] = [];
   const connectionProfiles: TestProfile[] = [];
   let backups = [backup];
-  let clients = options.secondClient ? [client, { ...client, name: "tablet", ip: "10.9.9.6" }] : [client];
+  let clients = options.clientRows ?? (options.secondClient ? [client, { ...client, name: "tablet", ip: "10.9.9.6" }] : [client]);
   let listenPort = 51820;
   let exitIp: string | null = "203.0.113.7";
   let blockStatus = options.blockEnabled ? activeBlock : { ...block, active: false, rule: false, rule_first: false };
@@ -118,7 +120,7 @@ export async function openManager(page: Page, options: ManagerOptions = {}) {
         case "list-text":
           return managementResult(action, "phone | 10.9.9.5 | Активен [осталось 7d]\n");
         case "stats":
-          return managementResult(action, JSON.stringify([{ name: client.name, ip: client.ip, rx: 2048, tx: 4096, status_code: "active" }]));
+          return managementResult(action, JSON.stringify(options.statsRows ?? [{ name: client.name, ip: client.ip, rx: 2048, tx: 4096, status_code: "active" }]));
         case "check":
           return managementResult("check --json", "Test health report", {
             report: { ok: true },

@@ -112,6 +112,173 @@ test("statistics show received and sent traffic", async ({ page }) => {
   expect(actions).toContain("stats");
 });
 
+test("client search matches names and addresses, and columns sort the filtered table", async ({ page }) => {
+  await openManager(page, { clientRows: [
+    { ...client, name: "Tablet10", ip: "10.9.9.10", client_ipv6: "fd00::10", status_code: "active" },
+    { ...client, name: "Tablet2", ip: "10.9.9.2", client_ipv6: "fd00::a", status_code: "inactive" },
+    { ...client, name: "Phone", ip: "10.9.9.20", status_code: "inactive" },
+  ] });
+  await page.getByRole("button", { name: /Клиенты$/ }).first().click();
+  const panel = page.locator(".clients-panel");
+  const names = panel.locator("tbody tr td strong");
+  const search = panel.locator(".panel-title").getByRole("searchbox");
+  const searchButton = panel.getByRole("button", { name: "Поиск", exact: true });
+  const regenerate = panel.getByRole("button", { name: "Перегенерировать все" });
+  const resetRoutes = panel.getByRole("button", { name: "Сбросить маршруты" });
+  await expect(search).toHaveCount(0);
+  await expect(regenerate).toBeVisible();
+  await expect(resetRoutes).toBeVisible();
+  const nameHeading = panel.getByRole("columnheader", { name: "Имя" });
+  await expect(nameHeading).toHaveAttribute("aria-sort", "ascending");
+  await expect(names).toHaveText(["Phone", "Tablet2", "Tablet10"]);
+  await panel.getByRole("row").filter({ hasText: "Phone" }).getByRole("checkbox").check();
+  await searchButton.click();
+  await expect(searchButton).toHaveAttribute("aria-expanded", "true");
+  await expect(search).toBeFocused();
+  await expect(regenerate).toHaveCount(0);
+  await expect(resetRoutes).toHaveCount(0);
+  await search.fill(" TABLET ");
+  await expect(names).toHaveText(["Tablet2", "Tablet10"]);
+  await expect(panel.getByText(/Выбрано:/)).toHaveCount(0);
+
+  await nameHeading.getByRole("button").click();
+  await expect(nameHeading).toHaveAttribute("aria-sort", "descending");
+  await expect(names).toHaveText(["Tablet10", "Tablet2"]);
+  for (const column of ["IPv4", "IPv6"]) {
+    const heading = panel.getByRole("columnheader", { name: column });
+    await heading.getByRole("button").click();
+    await expect(heading).toHaveAttribute("aria-sort", "ascending");
+    await expect(names).toHaveText(["Tablet2", "Tablet10"]);
+  }
+  await panel.getByRole("button", { name: "Статус" }).click();
+  await expect(names).toHaveText(["Tablet10", "Tablet2"]);
+  await panel.getByRole("button", { name: "Статус" }).click();
+  await expect(names).toHaveText(["Tablet2", "Tablet10"]);
+  await search.fill("9.9.10");
+  await expect(names).toHaveText(["Tablet10"]);
+  await search.fill("FD00::A");
+  await expect(names).toHaveText(["Tablet2"]);
+  await search.fill("missing");
+  await expect(panel.getByText("Клиенты не найдены")).toBeVisible();
+  await searchButton.click();
+  await expect(search).toHaveCount(0);
+  await expect(regenerate).toBeVisible();
+  await expect(resetRoutes).toBeVisible();
+  await expect(names).toHaveCount(3);
+});
+
+test("client search and sort survive refresh and adding clients", async ({ page }) => {
+  let pendingRefresh: Promise<void> | undefined;
+  const { requests } = await openManager(page, {
+    clientRows: [
+      { ...client, name: "Tablet2" },
+      { ...client, name: "Tablet10" },
+      { ...client, name: "Phone" },
+    ],
+    beforeManage: async request => {
+      if (request.action === "list") await pendingRefresh;
+    },
+  });
+  await page.getByRole("button", { name: /Клиенты$/ }).first().click();
+  const panel = page.locator(".clients-panel");
+  const names = panel.locator("tbody tr td strong");
+  const heading = panel.getByRole("columnheader", { name: "Имя" });
+  const searchButton = panel.getByRole("button", { name: "Поиск", exact: true });
+  const search = panel.getByRole("searchbox");
+  await heading.getByRole("button").click();
+  await searchButton.click();
+  await search.fill("tablet");
+  await expect(names).toHaveText(["Tablet10", "Tablet2"]);
+
+  let finishRefresh = () => {};
+  pendingRefresh = new Promise<void>(resolve => { finishRefresh = resolve; });
+  const listCount = requests.filter(request => request.action === "list").length;
+  try {
+    await page.getByRole("button", { name: /Обновить$/ }).first().click();
+    await expect.poll(() => requests.filter(request => request.action === "list").length).toBe(listCount + 1);
+    await expect(searchButton).toBeDisabled();
+  } finally {
+    finishRefresh();
+  }
+  await expect(searchButton).toBeEnabled();
+  await expect(search).toHaveValue("tablet");
+  await expect(heading).toHaveAttribute("aria-sort", "descending");
+  await expect(names).toHaveText(["Tablet10", "Tablet2"]);
+
+  await page.getByRole("button", { name: /Добавить клиента/ }).click();
+  await page.getByPlaceholder("iphone macbook family").fill("Tablet5 Laptop");
+  await page.getByRole("button", { name: "Добавить", exact: true }).click();
+  await expect(search).toHaveValue("tablet");
+  await expect(heading).toHaveAttribute("aria-sort", "descending");
+  await expect(names).toHaveText(["Tablet10", "Tablet5", "Tablet2"]);
+  await search.clear();
+  await expect(names).toHaveText(["Tablet10", "Tablet5", "Tablet2", "Phone", "Laptop"]);
+});
+
+test("traffic statistics search by name or address and sort by every data column", async ({ page }) => {
+  const { requests } = await openManager(page, { statsRows: [
+    { name: "Tablet10", ip: "10.9.9.10", rx: 1024, tx: 10, last_handshake: 1760000000, status_code: "active" },
+    { name: "Tablet2", ip: "10.9.9.2", rx: 100, tx: 4000, last_handshake: 0, status_code: "inactive" },
+  ] });
+  await page.getByRole("button", { name: /Статистика$/ }).first().click();
+  const panel = page.locator(".stats-panel");
+  const names = panel.locator("tbody tr td strong");
+  const search = panel.locator(".panel-title").getByRole("searchbox");
+  await expect(search).toBeVisible();
+  const nameHeading = panel.getByRole("columnheader", { name: "Клиент", exact: true });
+  await expect(nameHeading).toHaveAttribute("aria-sort", "ascending");
+  await expect(names).toHaveText(["Tablet2", "Tablet10"]);
+  await nameHeading.getByRole("button").click();
+  await expect(nameHeading).toHaveAttribute("aria-sort", "descending");
+  await expect(names).toHaveText(["Tablet10", "Tablet2"]);
+  await search.fill("tablet10");
+  await expect(names).toHaveText(["Tablet10"]);
+  await search.fill("10.9.9.2");
+  await expect(names).toHaveText(["Tablet2"]);
+  await search.fill("missing");
+  await expect(panel.getByText("Клиенты не найдены")).toBeVisible();
+  await search.clear();
+  for (const [column, first, second] of [
+    ["IP", "Tablet2", "Tablet10"],
+    ["Получено", "Tablet2", "Tablet10"],
+    ["Отправлено", "Tablet10", "Tablet2"],
+    ["Последний handshake", "Tablet2", "Tablet10"],
+    ["Статус", "Tablet10", "Tablet2"],
+  ]) {
+    const heading = panel.getByRole("columnheader", { name: column, exact: true });
+    await heading.getByRole("button").click();
+    await expect(heading).toHaveAttribute("aria-sort", "ascending");
+    await expect(names).toHaveText([first, second]);
+    await heading.getByRole("button").click();
+    await expect(heading).toHaveAttribute("aria-sort", "descending");
+    await expect(names).toHaveText([second, first]);
+  }
+  await search.fill("tablet");
+  const refresh = page.getByRole("button", { name: /Обновить$/ }).first();
+  await refresh.click();
+  await expect.poll(() => requests.filter(request => request.action === "stats").length).toBe(2);
+  await expect(refresh).toBeEnabled();
+  await expect(search).toHaveValue("tablet");
+  await expect(panel.getByRole("columnheader", { name: "Статус" })).toHaveAttribute("aria-sort", "descending");
+  await expect(names).toHaveText(["Tablet2", "Tablet10"]);
+});
+
+test("client and statistics search fields have the same size", async ({ page }) => {
+  await openManager(page);
+  await page.getByRole("button", { name: /Клиенты$/ }).first().click();
+  const clients = page.locator(".clients-panel");
+  await clients.getByRole("button", { name: "Поиск", exact: true }).click();
+  const clientSearch = clients.getByRole("searchbox");
+  await expect(clientSearch).toBeVisible();
+  const clientSize = await clientSearch.boundingBox();
+  expect(clientSize).not.toBeNull();
+
+  await page.getByRole("button", { name: /Статистика$/ }).first().click();
+  const statsSearch = page.locator(".stats-panel").getByRole("searchbox");
+  await expect(statsSearch).toBeVisible();
+  expect(await statsSearch.boundingBox()).toMatchObject({ width: clientSize?.width, height: clientSize?.height });
+});
+
 test("backups display the archive and require confirmation before deleting", async ({ page }) => {
   const { deletedBackups } = await openManager(page);
   await page.getByRole("button", { name: /Резервные копии$/ }).first().click();
