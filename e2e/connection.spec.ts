@@ -1,6 +1,66 @@
 import { expect, test } from "@playwright/test";
 import { backup, client, openManager } from "./manager-fixture";
 
+test("keeps independent table sort orders per connection after restarting", async ({ page }) => {
+  await openManager(page, { startWithoutProfiles: true });
+  const settings = page.locator(".connection-modal");
+  const openSettings = page.getByRole("button", { name: /Подключение$/ });
+  const clients = page.getByRole("button", { name: /Клиенты$/ }).first();
+  const stats = page.getByRole("button", { name: /Статистика$/ }).first();
+
+  async function connectTo(host: string) {
+    await settings.getByLabel("Адрес сервера").fill(host);
+    await settings.getByLabel("Путь к приватному ключу").fill("/test/key");
+    await settings.getByRole("button", { name: "Подключиться" }).click();
+    await expect(settings).toHaveCount(0);
+  }
+
+  const ipv4 = page.getByRole("columnheader", { name: "IPv4", exact: true });
+  const received = page.getByRole("columnheader", { name: "Получено", exact: true });
+  const sent = page.getByRole("columnheader", { name: "Отправлено", exact: true });
+  const clientName = page.getByRole("columnheader", { name: "Имя", exact: true });
+  const statsName = page.getByRole("columnheader", { name: "Клиент", exact: true });
+
+  await connectTo("first.example.test");
+  await clients.click();
+  await ipv4.getByRole("button").click();
+  await ipv4.getByRole("button").click();
+  await expect(ipv4).toHaveAttribute("aria-sort", "descending");
+  await stats.click();
+  await received.getByRole("button").click();
+  await expect(received).toHaveAttribute("aria-sort", "ascending");
+
+  await openSettings.click();
+  await connectTo("second.example.test");
+  await clients.click();
+  await expect(clientName).toHaveAttribute("aria-sort", "ascending");
+  await clientName.getByRole("button").click();
+  await stats.click();
+  await expect(statsName).toHaveAttribute("aria-sort", "ascending");
+  await sent.getByRole("button").click();
+  await sent.getByRole("button").click();
+
+  await page.reload();
+  await expect(settings).toBeVisible();
+  const picker = settings.getByLabel("Сохранённый профиль");
+  await picker.selectOption("root@first.example.test:22");
+  await settings.getByRole("button", { name: "Подключиться" }).click();
+  await expect(settings).toHaveCount(0);
+  await clients.click();
+  await expect(ipv4).toHaveAttribute("aria-sort", "descending");
+  await stats.click();
+  await expect(received).toHaveAttribute("aria-sort", "ascending");
+
+  await openSettings.click();
+  await picker.selectOption("root@second.example.test:22");
+  await settings.getByRole("button", { name: "Подключиться" }).click();
+  await expect(settings).toHaveCount(0);
+  await clients.click();
+  await expect(clientName).toHaveAttribute("aria-sort", "descending");
+  await stats.click();
+  await expect(sent).toHaveAttribute("aria-sort", "descending");
+});
+
 test("creates a connection from an empty form and reconnects with the saved settings", async ({ page }) => {
   const { connectionProfiles } = await openManager(page, { startWithoutProfiles: true });
   const settings = page.locator(".connection-modal");

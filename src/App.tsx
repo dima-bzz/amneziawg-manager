@@ -123,6 +123,36 @@ function nextTableSort<Column>(current: TableSort<Column>, column: Column): Tabl
   return { column, direction: current.column === column && current.direction === "ascending" ? "descending" : "ascending" };
 }
 
+function useProfileTableSort<Column extends string>(
+  profileId: string | undefined, table: string, columns: Record<Column, unknown>, defaultColumn: NoInfer<Column>,
+) {
+  const [sorts, setSorts] = useState<Record<string, TableSort<Column>>>({});
+  const key = `amneziawg.sort.${table}.${profileId ?? ""}`;
+  const savedSort = useMemo((): TableSort<Column> => {
+    try {
+      const saved = profileId ? JSON.parse(localStorage.getItem(key) ?? "null") as Partial<TableSort<Column>> | null : null;
+      if (saved && typeof saved.column === "string" && Object.prototype.hasOwnProperty.call(columns, saved.column) &&
+        (saved.direction === "ascending" || saved.direction === "descending")) {
+        return { column: saved.column, direction: saved.direction };
+      }
+    } catch { /* Invalid or unavailable settings use the default. */ }
+    return { column: defaultColumn, direction: "ascending" };
+  }, [columns, defaultColumn, key, profileId]);
+  const sort = sorts[key] ?? savedSort;
+
+  function changeSort(column: Column) {
+    const next = nextTableSort(sort, column);
+    setSorts(current => ({ ...current, [key]: next }));
+    if (profileId) {
+      try {
+        localStorage.setItem(key, JSON.stringify(next));
+      } catch { /* Sorting remains available for the current session. */ }
+    }
+  }
+
+  return { sort, changeSort };
+}
+
 function SortableHeading<Column extends string>({ column, sort, onSort }: Readonly<{
   column: Column; sort: TableSort<Column>; onSort: (column: Column) => void;
 }>) {
@@ -248,6 +278,10 @@ function profileWorkDir(profile: Pick<Profile, "workDir">): string {
 
 function serverAddress(profile: Profile): string {
   return `${profile.host.trim().toLowerCase()}:${profile.port}`;
+}
+
+function connectionProfileId(profile: Profile): string {
+  return `${profile.user}@${profile.host}:${profile.port}`;
 }
 
 function sshErrorText(error: unknown): string {
@@ -534,7 +568,6 @@ function App() {
   const [clients, setClients] = useState<Client[]>([]);
   const [clientSearchOpen, setClientSearchOpen] = useState(false);
   const [clientSearch, setClientSearch] = useState("");
-  const [clientSort, setClientSort] = useState<TableSort<keyof typeof clientColumns>>({ column: "Имя", direction: "ascending" });
   const [clientsStale, setClientsStale] = useState(true);
   const [statsStale, setStatsStale] = useState(true);
   const [recoveries, setRecoveries] = useState<Record<string, Recovery>>({});
@@ -570,7 +603,9 @@ function App() {
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [stats, setStats] = useState<StatRow[]>([]);
   const [statsSearch, setStatsSearch] = useState("");
-  const [statsSort, setStatsSort] = useState<TableSort<keyof typeof statsColumns>>({ column: "Клиент", direction: "ascending" });
+  const activeProfileId = server ? connectionProfileId(server.profile) : undefined;
+  const { sort: clientSort, changeSort: changeClientSort } = useProfileTableSort(activeProfileId, "clients", clientColumns, "Имя");
+  const { sort: statsSort, changeSort: changeStatsSort } = useProfileTableSort(activeProfileId, "stats", statsColumns, "Клиент");
   const visibleClients = useMemo(() => findTableRows(clients, clientSearch, clientSort, clientColumns), [clients, clientSearch, clientSort]);
   const visibleStats = useMemo(() => findTableRows(stats, statsSearch, statsSort, statsColumns), [stats, statsSearch, statsSort]);
   const [backups, setBackups] = useState<Backup[]>([]);
@@ -728,7 +763,7 @@ function App() {
   const modalOpen = showSettings || showAdd || [confirmation, expiryEditor, editClient, renameEditor, clientFiles].some(Boolean);
   const filesBusy = pending?.action === "client-files";
   const saveProgress = writingFile ? "Сохраняем…" : "Выбираем место…";
-  const profileId = `${draftProfile.user}@${draftProfile.host}:${draftProfile.port}`;
+  const profileId = connectionProfileId(draftProfile);
   const selectedSavedProfile = savedProfiles.find(item => item.id === profileId);
   const preferredProfile = savedProfiles.find(item => item.id === defaultProfileId);
   const isDefaultProfile = preferredProfile?.id === profileId;
@@ -1538,7 +1573,7 @@ function App() {
           </div>}
           <div className="table-wrap"><table>
             <thead><tr><th></th>{(Object.keys(clientColumns) as (keyof typeof clientColumns)[]).map(column =>
-              <SortableHeading key={column} column={column} sort={clientSort} onSort={column => setClientSort(current => nextTableSort(current, column))} />
+              <SortableHeading key={column} column={column} sort={clientSort} onSort={changeClientSort} />
             )}<th className="client-expiry-heading">Срок действия</th><th></th></tr></thead>
             <tbody>{visibleClients.length ? visibleClients.map(client => <tr key={client.name}>
               <td><input type="checkbox" disabled={clientActionsDisabled} checked={selected.has(client.name)} onChange={() => toggle(client.name)} /></td>
@@ -1577,7 +1612,7 @@ function App() {
         {statsStale && connected && !isPending("stats") && <output className="notice warning data-warning"><strong>Актуальная статистика недоступна. Нажмите «Обновить».</strong></output>}
         <div className="table-wrap"><table>
           <thead><tr>{(Object.keys(statsColumns) as (keyof typeof statsColumns)[]).map(column =>
-            <SortableHeading key={column} column={column} sort={statsSort} onSort={column => setStatsSort(current => nextTableSort(current, column))} />
+            <SortableHeading key={column} column={column} sort={statsSort} onSort={changeStatsSort} />
           )}</tr></thead>
           <tbody>{visibleStats.length ? visibleStats.map(row => <tr key={row.name}><td><strong>{row.name}</strong></td><td className="mono">{row.ip ?? "—"}</td><td>{bytes(row.rx)}</td><td>{bytes(row.tx)}</td><td>{row.last_handshake ? new Date(row.last_handshake * 1000).toLocaleString("ru-RU") : "Никогда"}</td><td><span className="status">{row.status ?? "Нет данных"}</span></td></tr>) : <tr><td className="empty" colSpan={6}>{isPending("stats") ? "Загружаем статистику…" : stats.length ? "Клиенты не найдены" : "Статистика отсутствует"}</td></tr>}</tbody>
         </table></div>
